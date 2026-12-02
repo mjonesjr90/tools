@@ -200,7 +200,6 @@ Each milestone ends with something usable you can try on your own devices.
 | **QUIC on iOS through the Tailscale VPN** (MTU 1280, datagram support). | A minimal echo app that measures RTT and throughput over the tailnet on cellular. |
 | **DERP relay bandwidth** too low for video. | Force a relayed path (`tailscale ping` shows the path) and measure the bitrate you get. |
 | **iOS clipboard paste prompts** are annoying. | Confirm whether the on-foreground sync triggers a prompt every time, and pick the UX. |
-| **Apple developer account.** A free account's builds expire after 7 days on device. | Recommended: Apple Developer Program ($99/yr) for TestFlight and Developer ID notarization of the Mac agent. |
 
 ## 7. Tooling and testing
 
@@ -221,4 +220,5 @@ Each milestone ends with something usable you can try on your own devices.
 | 2026-12-02 | QUIC (Network.framework) | Independent streams + datagrams + built-in TLS |
 | 2026-12-02 | All v1 features: clipboard, audio, files, multi-monitor | User requirement; sequenced after core video, control and Duo laptop mode (M6–M9) |
 | 2026-12-02 | iPhone Duo laptop mode built with `ArrangementView` `.overlay` | The system already puts secondary on top and primary below when folded like a laptop, so we don't need our own posture detection |
+| 2026-12-02 | Apple Developer Program (have it) | iOS builds go through TestFlight (no 7-day expiry); the Mac agent is signed with Developer ID and notarized; one Team ID used for both apps' signing and Keychain sharing |
 | 2026-12-02 | Custom keyboard instead of the iOS system keyboard | Needs raw Mac key codes, Cmd/Option/Fn, chords, and a layout that fits half the screen |

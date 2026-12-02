@@ -24,4 +24,4 @@ remote-desktop/
 - A Mac running macOS 26+ with the latest Xcode (iPhone Duo support needs a version newer than Xcode 26)
 - An iPhone, iPhone Duo or iPad on the latest iOS/iPadOS
 - Tailscale installed and signed in on both devices, with the same tailnet
-- (Recommended) An Apple Developer Program membership for TestFlight and notarization
+- An Apple Developer Program membership (for TestFlight and for notarizing the Mac agent)
