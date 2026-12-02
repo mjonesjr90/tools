@@ -1,6 +1,7 @@
 # remote-desktop
 
-Control a MacBook Pro from an iPhone or iPad from anywhere, over [Tailscale](https://tailscale.com).
+Control a MacBook Pro from an iPhone, iPhone Duo or iPad from anywhere, over [Tailscale](https://tailscale.com).
+On iPhone Duo, partially folding it like a laptop turns the bottom half into a keyboard and trackpad.
 
 **Status:** planning. See [docs/PLAN.md](docs/PLAN.md) for the full plan, architecture, and milestones.
 
@@ -9,7 +10,7 @@ Control a MacBook Pro from an iPhone or iPad from anywhere, over [Tailscale](htt
 ```
 remote-desktop/
 ├── Apps/
-│   ├── iOS/                  ← universal iPhone + iPad SwiftUI client
+│   ├── iOS/                  ← universal iPhone, iPhone Duo + iPad SwiftUI client
 │   └── MacAgent/             ← macOS menu-bar agent: capture, encode, input injection
 ├── Packages/
 │   └── RemoteDesktopKit/     ← shared Swift package: protocol, QUIC transport, security, media helpers
@@ -20,7 +21,7 @@ remote-desktop/
 
 ## Requirements
 
-- A Mac running macOS 26+ with Xcode 26+
-- An iPhone or iPad running iOS/iPadOS 26+
+- A Mac running macOS 26+ with the latest Xcode (iPhone Duo support needs a version newer than Xcode 26)
+- An iPhone, iPhone Duo or iPad on the latest iOS/iPadOS
 - Tailscale installed and signed in on both devices, with the same tailnet
 - (Recommended) An Apple Developer Program membership for TestFlight and notarization

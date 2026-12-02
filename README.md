@@ -19,7 +19,7 @@ tools/                      ← repo root
 
 | Tool | Status | Platforms | Description |
 |---|---|---|---|
-| [remote-desktop](tools/remote-desktop/README.md) | Planning | iOS, iPadOS, macOS | Control a MacBook from an iPhone or iPad from anywhere, over Tailscale |
+| [remote-desktop](tools/remote-desktop/README.md) | Planning | iOS (incl. iPhone Duo), iPadOS, macOS | Control a MacBook from an iPhone or iPad from anywhere, over Tailscale |
 
 ## Adding a tool
 

@@ -5,7 +5,8 @@ Control a MacBook Pro from an iPhone or iPad from anywhere, over Tailscale.
 ## 1. Goals
 
 **v1 must:**
-- Run on iPhone and iPad as one universal SwiftUI app.
+- Run on iPhone (including **iPhone Duo**) and iPad as one universal SwiftUI app.
+- On iPhone Duo, turn into a **mini laptop when partially folded**: the Mac's screen on the top half and a full keyboard plus trackpad on the bottom half (§2.5).
 - Show any of the Mac's displays (multi-monitor) with low latency over Tailscale, both on home Wi-Fi and on cellular.
 - Provide full mouse and keyboard control: touch-as-trackpad mode, direct-touch mode, a hardware keyboard, and an iPad trackpad or mouse.
 - Sync the clipboard in both directions.
@@ -96,6 +97,59 @@ Fallback: if QUIC on iOS turns out to be a problem, use a TCP stream for control
 - **Clipboard:** iOS shows a paste-permission prompt when an app reads `UIPasteboard`, so Mac → phone sync is automatic (we write to the phone's clipboard), and phone → Mac happens on demand (a "Send clipboard" button, or automatically when the app comes to the foreground, with a setting).
 - **Files:** a document picker to send, a share-sheet extension ("Send to Mac") in v1.1, and received files saved to the app's Files-app folder.
 - **Lifecycle:** iOS suspends the app in the background, so the session drops. Reconnect fast on return, using QUIC with a cached session plus a quick keyframe request.
+- **Reusable input components:** the keyboard and trackpad are standalone SwiftUI views (`RemoteKeyboardView`, `RemoteTrackpadView`) that produce `RDProtocol` input events. The same components are used in the overlay on a flat screen, in the Duo's folded laptop mode (§2.5), and in an optional docked mode on iPad.
+
+### 2.5 iPhone Duo: folded "laptop mode"
+
+Sources: [Designing for iPhone Duo (HIG)](https://developer.apple.com/design/human-interface-guidelines/designing-for-iphone-duo), [Preparing your app for iPhone Duo](https://developer.apple.com/documentation/technologyoverviews/preparing-your-app-for-iphone-duo), [`ArrangementView`](https://developer.apple.com/documentation/swiftui/arrangementview), [`ReservedRegion`](https://developer.apple.com/documentation/swiftui/reservedregion).
+
+**What the device does.** iPhone Duo has a compact, wide outer display and a large inner display, plus a center hinge. It can be closed, fully open, or partially folded like a book (fold runs vertically) or like a laptop (fold runs horizontally). When it's partially open, the system reports the fold as an active **division** reserved region. When it's fully open, the division is inactive.
+
+**How the app behaves in each pose:**
+
+| Pose | Layout |
+|---|---|
+| **Closed** (outer display) | Full-screen Mac view, trackpad-style touch, controls in the system's vertical side bar. Same as a regular iPhone. |
+| **Fully open** (inner display, flat) | Full-screen Mac view. The keyboard and trackpad are an optional floating overlay you can toggle. |
+| **Partially folded like a laptop** (horizontal fold) | ⭐ **Laptop mode:** the Mac's screen fills the top half, and the bottom half becomes an input deck with a Mac-layout keyboard and a trackpad below it. Nothing is drawn in the fold. |
+| **Partially folded like a book** (vertical fold) | The Mac's screen on the leading half; a trackpad plus a compact key row (Esc, Tab, modifiers, arrows, a button that brings up the keyboard) on the trailing half. |
+
+**How it's built: `ArrangementView` with the overlay style.** This is exactly the case the overlay style is designed for: layered views when the screen is flat, and separate sides of the fold when it's partially open.
+
+```swift
+ArrangementView {
+    InputDeckView(session: session)      // primary: keyboard + trackpad
+} secondary: {
+    RemoteScreenView(session: session)   // secondary: the Mac's screen
+}
+.arrangementViewStyle(.overlay)
+```
+
+- **Flat** (closed or fully open): the primary view (the input deck) layers over the secondary (the Mac's screen). The deck is hidden by default and shown as a translucent overlay on demand.
+- **Folded like a laptop:** the system puts the secondary view on **top** and the primary view on the **bottom**. That gives the screen-above, keyboard-below laptop layout with no posture-detection code of our own.
+- **Folded like a book:** secondary leading, primary trailing. That gives the screen beside the trackpad.
+- `InputDeckView` reads its own size and the active pose to choose between the full deck (keyboard + trackpad) and the compact deck (trackpad + key row).
+- Following Apple's guidance, the arrangement view sits **outside** any `NavigationStack` or `NavigationSplitView` content containers, and the toolbar is attached around it.
+
+**Input deck design (bottom half in laptop mode):**
+- **Keyboard:** a custom Mac-layout keyboard view, *not* the iOS system keyboard. It sends raw macOS virtual key codes, so Cmd, Option, Ctrl and Fn work and shortcuts like Cmd-Tab and Cmd-Space reach the Mac. Modifiers can be latched (tap) or held (hold plus a second finger), and multi-touch allows chords. Keys give haptic feedback via `.sensoryFeedback` and key-repeat on hold. The layout scales to the half-screen size, with a Fn row that can collapse.
+- **Trackpad:** a strip below the keyboard, sized like a MacBook trackpad relative to the keyboard.
+  - One finger moves the pointer. It uses acceleration curves that feel like macOS.
+  - Tap to click; two-finger tap or click to right-click.
+  - Two-finger scroll, with momentum.
+  - Tap-and-a-half or three-finger drag to drag.
+  - Pinch to zoom the *local* view of the Mac screen.
+  - Three-finger swipes for Mission Control and switching Spaces, which the agent sends as Ctrl-arrow key shortcuts.
+- **Layout:** if the deck is too short for both keyboard and trackpad (small half, landscape), the trackpad takes the full deck and a key-row button opens the keyboard over it.
+- **Pose changes:** keep the session and the video stream running when the pose changes, and only resize the layout. Ask the agent to change its encode resolution to match the new size of the screen view, after a short debounce.
+
+**Other Duo requirements:**
+- **Vertical toolbars:** on the outer display, and in landscape on the inner display, the system places toolbars on the side. The session toolbar uses system `toolbar` items with both a title and an SF Symbol (`Label`), grouped with `ToolbarItemGroup`, and with `visibilityPriority` so that Disconnect, Keyboard toggle and Display picker overflow last. No custom bars.
+- **Cameras:** the screen view stays clear of the always-active outer camera by reading `reservedRegions(kind: .occlusion)` from `GeometryProxy`. The stats overlay and floating controls do the same.
+- **Fold in custom layouts:** any custom layout that doesn't use the arrangement view checks `reservedRegions(kind: .division)` and keeps content off the fold. Use `.includeInactive` to reserve space ahead of time and avoid jumps when the device folds.
+- **Aspect ratio:** the Mac's display is 16:10, and each half of the inner display has a different shape, so the screen view aspect-fits into its half and can be pinch-zoomed.
+- **Testing:** preview each pose with Xcode's **Device Hub** and the iPhone Duo simulator, then test on the real device.
+- **SDK:** build with the latest Xcode. Apple notes that apps built with Xcode 26 and earlier don't extend under the status bar and camera on iPhone Duo.
 
 ## 3. Tailscale: which integration scales better?
 
@@ -126,15 +180,16 @@ Each milestone ends with something usable you can try on your own devices.
 |---|---|---|
 | M0 | **Scaffolding** | Xcode workspace, both app targets, `RemoteDesktopKit` with `swift test` passing, CI building on macOS runners. |
 | M1 | **Pixels on the phone** | The agent captures the main display, encodes H.264, and sends over QUIC. The iPhone shows it over Tailscale. Hardcoded host, no auth. |
-| M2 | **Control** | Trackpad and direct-touch modes, clicks, drag, scroll, software and hardware keyboard. Accessibility permission flow. |
+| M2 | **Control** | Trackpad and direct-touch modes, clicks, drag, scroll, hardware keyboard. The custom `RemoteKeyboardView` and `RemoteTrackpadView` components are built here and used as an overlay. Accessibility permission flow. |
 | M3 | **Secure pairing** | QR pairing, certificate pinning, Tailscale-only bind, `whois` check, revoke device. *From here on it's safe to leave running.* |
 | M4 | **Feels native** | HEVC, adaptive bitrate, local cursor rendering, Retina-aware scaling, pinch-zoom, fast reconnect, stats overlay. |
-| M5 | **Multi-monitor** | Display list in the handshake, a picker on the client, switching without reconnecting. |
-| M6 | **Clipboard** | Text, RTF, and images in both directions, with echo suppression. |
-| M7 | **Audio** | System audio streamed with low latency, plus a mute toggle. |
-| M8 | **File transfer** | Both directions, with progress and resume, and a Files-app folder on the client. |
-| M9 | **iPad polish** | Pointer lock with trackpad or mouse, keyboard shortcuts, Stage Manager and multiple windows, layouts for iPad sizes. |
-| M10 | **Hardening** | Launch at login, keep-awake, crash-free reconnect testing on cellular, TestFlight build, a "Send to Mac" share extension. |
+| M5 | **iPhone Duo laptop mode** | `ArrangementView` overlay layout. Fold it like a laptop and you get the screen on top and keyboard plus trackpad below; fold it like a book and you get the screen beside the trackpad. Vertical toolbars correct, camera regions avoided, resolution follows pose changes, tested in Device Hub and on device. |
+| M6 | **Multi-monitor** | Display list in the handshake, a picker on the client, switching without reconnecting. |
+| M7 | **Clipboard** | Text, RTF, and images in both directions, with echo suppression. |
+| M8 | **Audio** | System audio streamed with low latency, plus a mute toggle. |
+| M9 | **File transfer** | Both directions, with progress and resume, and a Files-app folder on the client. |
+| M10 | **iPad polish** | Pointer lock with trackpad or mouse, keyboard shortcuts, Stage Manager and multiple windows, layouts for iPad sizes, an optional docked input deck. |
+| M11 | **Hardening** | Launch at login, keep-awake, crash-free reconnect testing on cellular, TestFlight build, a "Send to Mac" share extension. |
 
 ## 6. Risks and spikes (check before M1)
 
@@ -149,7 +204,8 @@ Each milestone ends with something usable you can try on your own devices.
 
 ## 7. Tooling and testing
 
-- **Xcode 26+**, Swift 6 with strict concurrency, and minimum OS of **iOS/iPadOS 26** and **macOS 26** (personal use, so target the latest and get the newest ScreenCaptureKit and Network.framework APIs).
+- **The latest Xcode** (newer than Xcode 26, which iPhone Duo's full-screen layout requires) and Swift 6 with strict concurrency. Target the **latest iOS/iPadOS SDK** (needed for `ArrangementView` and `ReservedRegion`) and **macOS 26+** for the agent. This is for personal use, so we target the newest APIs.
+- **Device Hub** in Xcode, to preview the iPhone Duo's poses.
 - **Unit tests:** `RDProtocol` encode/decode round-trips, framing fuzz tests, and the bitrate controller (`swift test`).
 - **Loopback test:** run the agent and a macOS test client on the same Mac to benchmark latency without the phone.
 - **Network conditioning:** use Network Link Conditioner on the Mac and iPhone to simulate 4G/5G loss and latency.
@@ -163,4 +219,6 @@ Each milestone ends with something usable you can try on your own devices.
 | 2026-12-02 | Universal iPhone + iPad app | Same code; the iPad is the better remote-desktop screen |
 | 2026-12-02 | Existing Tailscale app for v1, behind a `Transport` abstraction | Least work now; embedded TailscaleKit stays possible later |
 | 2026-12-02 | QUIC (Network.framework) | Independent streams + datagrams + built-in TLS |
-| 2026-12-02 | All v1 features: clipboard, audio, files, multi-monitor | User requirement; sequenced after core video and control (M5–M8) |
+| 2026-12-02 | All v1 features: clipboard, audio, files, multi-monitor | User requirement; sequenced after core video, control and Duo laptop mode (M6–M9) |
+| 2026-12-02 | iPhone Duo laptop mode built with `ArrangementView` `.overlay` | The system already puts secondary on top and primary below when folded like a laptop, so we don't need our own posture detection |
+| 2026-12-02 | Custom keyboard instead of the iOS system keyboard | Needs raw Mac key codes, Cmd/Option/Fn, chords, and a layout that fits half the screen |
