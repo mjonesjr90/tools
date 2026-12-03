@@ -1,0 +1,298 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 77;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		B3D85A0B16842BF10AA54FB7 /* RDProtocol */ = {isa = PBXBuildFile; productRef = E9882A3B3EA388875DEE3796 /* RDProtocol */; };
+		A006DBEE727E1D9CEC283C1C /* RDTransport */ = {isa = PBXBuildFile; productRef = 8D53E39627D024F7D57B6FD2 /* RDTransport */; };
+		0626533E7186A79B6BF34C97 /* RDSecurity */ = {isa = PBXBuildFile; productRef = A2B0A20C30ED483A477334F2 /* RDSecurity */; };
+		1913979F979568ED42A9617F /* RDMedia */ = {isa = PBXBuildFile; productRef = EC29B1B7C86FB431C6BFCFE9 /* RDMedia */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXFileReference section */
+		DA41A712CA89C068EFB2477D /* MacAgent.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = MacAgent.app; sourceTree = BUILT_PRODUCTS_DIR; };
+/* End PBXFileReference section */
+
+/* Begin PBXFileSystemSynchronizedRootGroup section */
+		421A3AC47A8A2B89FA468BB5 /* MacAgent */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			path = MacAgent;
+			sourceTree = "<group>";
+		};
+/* End PBXFileSystemSynchronizedRootGroup section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		354561E1D359E3066D1141A7 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				B3D85A0B16842BF10AA54FB7 /* RDProtocol */,
+				A006DBEE727E1D9CEC283C1C /* RDTransport */,
+				0626533E7186A79B6BF34C97 /* RDSecurity */,
+				1913979F979568ED42A9617F /* RDMedia */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		EEC8334CCFEBABD3112E9970 = {
+			isa = PBXGroup;
+			children = (
+				421A3AC47A8A2B89FA468BB5 /* MacAgent */,
+				2E02A110309C2CD43C10E1C2 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		2E02A110309C2CD43C10E1C2 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				DA41A712CA89C068EFB2477D /* MacAgent.app */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		7F710202236A1CED12AC6B3D /* MacAgent */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = FFE5EC5136E3DE31C02C1969;
+			buildPhases = (
+				88A091BE66EED303187774B0 /* Sources */,
+				354561E1D359E3066D1141A7 /* Frameworks */,
+				A617A46DA0FCE01F35523B3F /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			fileSystemSynchronizedGroups = (
+				421A3AC47A8A2B89FA468BB5 /* MacAgent */,
+			);
+			name = MacAgent;
+			packageProductDependencies = (
+				E9882A3B3EA388875DEE3796 /* RDProtocol */,
+				8D53E39627D024F7D57B6FD2 /* RDTransport */,
+				A2B0A20C30ED483A477334F2 /* RDSecurity */,
+				EC29B1B7C86FB431C6BFCFE9 /* RDMedia */,
+			);
+			productName = MacAgent;
+			productReference = DA41A712CA89C068EFB2477D /* MacAgent.app */;
+			productType = "com.apple.product-type.application";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		2FE63987D327061CD77047F3 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = 1;
+				LastSwiftUpdateCheck = 2720;
+				LastUpgradeCheck = 2720;
+				TargetAttributes = {
+					7F710202236A1CED12AC6B3D = {
+						CreatedOnToolsVersion = 27.2;
+					};
+				};
+			};
+			buildConfigurationList = C5C08658E52F4800B68467F4;
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				en,
+				Base,
+			);
+			mainGroup = EEC8334CCFEBABD3112E9970;
+			minimizedProjectReferenceProxies = 1;
+			packageReferences = (
+				D626E7ECC570AC20D6370DE1 /* XCLocalSwiftPackageReference "../../Packages/RemoteDesktopKit" */,
+			);
+			preferredProjectObjectVersion = 77;
+			productRefGroup = 2E02A110309C2CD43C10E1C2 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				7F710202236A1CED12AC6B3D /* MacAgent */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		A617A46DA0FCE01F35523B3F /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		88A091BE66EED303187774B0 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin XCBuildConfiguration section */
+		0CA76320A4C2BF7CD5D8A5BE /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				DEVELOPMENT_TEAM = DS9LN4472U;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu17;
+				LOCALIZATION_PREFERS_STRING_CATALOGS = YES;
+				SWIFT_VERSION = 6.0;
+				SWIFT_STRICT_CONCURRENCY = complete;
+				SWIFT_UPCOMING_FEATURE_INFER_ISOLATED_CONFORMANCES = YES;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_TESTABILITY = YES;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				ONLY_ACTIVE_ARCH = YES;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "DEBUG $(inherited)";
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+				SDKROOT = macosx;
+				MACOSX_DEPLOYMENT_TARGET = 26.0;
+			};
+			name = Debug;
+		};
+		931790136416B7BCA1684A79 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				DEVELOPMENT_TEAM = DS9LN4472U;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu17;
+				LOCALIZATION_PREFERS_STRING_CATALOGS = YES;
+				SWIFT_VERSION = 6.0;
+				SWIFT_STRICT_CONCURRENCY = complete;
+				SWIFT_UPCOMING_FEATURE_INFER_ISOLATED_CONFORMANCES = YES;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				ENABLE_NS_ASSERTIONS = NO;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				VALIDATE_PRODUCT = YES;
+				MTL_ENABLE_DEBUG_INFO = NO;
+				SDKROOT = macosx;
+				MACOSX_DEPLOYMENT_TARGET = 26.0;
+			};
+			name = Release;
+		};
+		691F49203FCF66D4F6779792 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				MARKETING_VERSION = 0.1;
+				DEVELOPMENT_TEAM = DS9LN4472U;
+				GENERATE_INFOPLIST_FILE = YES;
+				PRODUCT_BUNDLE_IDENTIFIER = com.malcomjones.remotedesktop.agent;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				ENABLE_PREVIEWS = YES;
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				ENABLE_APP_SANDBOX = NO;
+				ENABLE_HARDENED_RUNTIME = YES;
+				COMBINE_HIDPI_IMAGES = YES;
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				INFOPLIST_KEY_CFBundleDisplayName = "Remote Desktop Agent";
+				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.utilities";
+				INFOPLIST_KEY_LSUIElement = YES;
+				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/../Frameworks";
+			};
+			name = Debug;
+		};
+		594799B9DF771A8970CC2F76 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				MARKETING_VERSION = 0.1;
+				DEVELOPMENT_TEAM = DS9LN4472U;
+				GENERATE_INFOPLIST_FILE = YES;
+				PRODUCT_BUNDLE_IDENTIFIER = com.malcomjones.remotedesktop.agent;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				ENABLE_PREVIEWS = YES;
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				ENABLE_APP_SANDBOX = NO;
+				ENABLE_HARDENED_RUNTIME = YES;
+				COMBINE_HIDPI_IMAGES = YES;
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				INFOPLIST_KEY_CFBundleDisplayName = "Remote Desktop Agent";
+				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.utilities";
+				INFOPLIST_KEY_LSUIElement = YES;
+				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/../Frameworks";
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		C5C08658E52F4800B68467F4 = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				0CA76320A4C2BF7CD5D8A5BE /* Debug */,
+				931790136416B7BCA1684A79 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		FFE5EC5136E3DE31C02C1969 = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				691F49203FCF66D4F6779792 /* Debug */,
+				594799B9DF771A8970CC2F76 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+/* End XCConfigurationList section */
+
+/* Begin XCLocalSwiftPackageReference section */
+		D626E7ECC570AC20D6370DE1 /* XCLocalSwiftPackageReference "../../Packages/RemoteDesktopKit" */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = ../../Packages/RemoteDesktopKit;
+		};
+/* End XCLocalSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		E9882A3B3EA388875DEE3796 /* RDProtocol */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = D626E7ECC570AC20D6370DE1 /* XCLocalSwiftPackageReference "../../Packages/RemoteDesktopKit" */;
+			productName = RDProtocol;
+		};
+		8D53E39627D024F7D57B6FD2 /* RDTransport */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = D626E7ECC570AC20D6370DE1 /* XCLocalSwiftPackageReference "../../Packages/RemoteDesktopKit" */;
+			productName = RDTransport;
+		};
+		A2B0A20C30ED483A477334F2 /* RDSecurity */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = D626E7ECC570AC20D6370DE1 /* XCLocalSwiftPackageReference "../../Packages/RemoteDesktopKit" */;
+			productName = RDSecurity;
+		};
+		EC29B1B7C86FB431C6BFCFE9 /* RDMedia */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = D626E7ECC570AC20D6370DE1 /* XCLocalSwiftPackageReference "../../Packages/RemoteDesktopKit" */;
+			productName = RDMedia;
+		};
+/* End XCSwiftPackageProductDependency section */
+	};
+	rootObject = 2FE63987D327061CD77047F3 /* Project object */;
+}

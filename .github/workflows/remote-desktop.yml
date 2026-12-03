@@ -1,0 +1,25 @@
+name: remote-desktop
+
+on:
+  push:
+    paths: ['tools/remote-desktop/**', 'shared/**', '.github/workflows/remote-desktop.yml']
+  pull_request:
+    paths: ['tools/remote-desktop/**', 'shared/**', '.github/workflows/remote-desktop.yml']
+
+defaults:
+  run:
+    working-directory: tools/remote-desktop
+
+jobs:
+  build-and-test:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Select latest Xcode
+        run: sudo xcode-select -s "$(ls -d /Applications/Xcode*.app | sort -V | tail -1)" && xcodebuild -version
+      - name: Test RemoteDesktopKit
+        run: swift test --package-path Packages/RemoteDesktopKit
+      - name: Build Mac agent
+        run: xcodebuild -workspace RemoteDesktop.xcworkspace -scheme MacAgent -destination 'generic/platform=macOS' CODE_SIGNING_ALLOWED=NO build
+      - name: Build iOS app
+        run: xcodebuild -workspace RemoteDesktop.xcworkspace -scheme RemoteDesktop -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO build
