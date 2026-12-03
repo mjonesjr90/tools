@@ -939,3 +939,15 @@ Recorded as the steps land. **[V]** here means run in `swift test` on this Mac (
   `tailscale status` (§5.1). The supervisor listens on what its `addresses` closure returns; the app can filter
   with `TailscaleCLI().status()?.addresses` (step 11) inside that closure's source.
 - Real QUIC bound through the supervisor to `127.0.0.1` **[V]**; a real Tailscale address is go/no-go B.
+
+### Step 7 — pairing code
+
+- As designed. Details §3.1 left open: `PairingPayloadError.invalid(PairingPayload.Field)` with
+  `Field = address | hostName | port | token | fingerprint | agentName | length`; a known key that appears twice
+  is invalid; values are percent-decoded strictly (only unreserved characters may appear unescaped); base64url
+  must be canonical (no padding, no stray bits).
+- `init(parsing:)` enforces the rules of the table (address in 100.64.0.0/10, and so on). The memberwise
+  initializer does not, so tests and the loopback self-tests can build a code for `127.0.0.1`.
+- `text` cuts the agent name to 64 characters, and further if percent-encoding would push the code past 512
+  bytes, so what the Mac shows always parses.
+- `PairingToken` prints as `PairingToken(redacted)` wherever it is interpolated or described.
