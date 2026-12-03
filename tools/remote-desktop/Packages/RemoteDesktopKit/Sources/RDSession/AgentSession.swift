@@ -1,0 +1,265 @@
+import Foundation
+import RDMedia
+import RDProtocol
+import RDTransport
+
+/// The agent's side of one viewer connection: answers the handshake, replies to pings, and drives
+/// the video source. One instance per accepted `TransportConnection`.
+///
+/// Typical use, for each connection from the listener:
+/// ```swift
+/// let session = AgentSession(connection: connection, configuration: configuration, source: source)
+/// Task { for await event in session.events { /* update menu */ } }
+/// let reason = await session.run()     // returns when the viewer is gone
+/// ```
+public actor AgentSession {
+    public struct Configuration: Sendable {
+        public var agentName: String
+        public var capabilities: Capabilities
+        public var sessionID: String
+        public var minVersion: UInt16
+        public var maxVersion: UInt16
+        /// How long a new connection has to open the control stream and say hello.
+        public var handshakeTimeout: Duration
+        /// After refusing a client, how long to wait for it to hang up before closing ourselves,
+        /// so the refusal has time to arrive.
+        public var rejectGrace: Duration
+
+        public init(
+            agentName: String, capabilities: Capabilities, sessionID: String = UUID().uuidString,
+            minVersion: UInt16 = minSupportedProtocolVersion, maxVersion: UInt16 = protocolVersion,
+            handshakeTimeout: Duration = .seconds(5), rejectGrace: Duration = .milliseconds(500)
+        ) {
+            self.agentName = agentName
+            self.capabilities = capabilities
+            self.sessionID = sessionID
+            self.minVersion = minVersion
+            self.maxVersion = maxVersion
+            self.handshakeTimeout = handshakeTimeout
+            self.rejectGrace = rejectGrace
+        }
+    }
+
+    public enum Event: Sendable, Equatable {
+        /// The viewer passed the handshake.
+        case established(Hello, version: UInt16)
+        case videoStarted(VideoConfig)
+        /// The video source could not start; the session stays up without video.
+        case videoFailed(String)
+        case stats(ClientStats)
+        case ended(SessionEndReason)
+    }
+
+    /// Session events, in order. **Single consumer.** Finishes when the session ends.
+    public nonisolated let events: AsyncStream<Event>
+
+    /// The viewer's hello, once the handshake has succeeded.
+    public private(set) var client: Hello?
+    public private(set) var endReason: SessionEndReason?
+    /// The certificate fingerprint the viewer presented, if any (always `nil` before M3).
+    public nonisolated var peerFingerprintHex: String? { connection.peerFingerprint?.hex }
+
+    private let connection: any TransportConnection
+    private let configuration: Configuration
+    private let source: (any VideoSource)?
+    private let isBusy: @Sendable () -> Bool
+    private let now: @Sendable () -> UInt64
+    private let eventContinuation: AsyncStream<Event>.Continuation
+
+    private var handshake: AgentHandshake
+    private var control: FramedStream?
+    private var started = false
+    private var streamTasks: [Task<Void, Never>] = []
+    private var timeoutTask: Task<Void, Never>?
+    private var graceTask: Task<Void, Never>?
+
+    /// - Parameters:
+    ///   - source: Where video comes from. `nil` runs the control channel only.
+    ///   - isBusy: Asked when a hello arrives; return true to refuse with `busy` (single-viewer rule).
+    ///   - now: The agent clock in microseconds, the same clock that stamps captured frames.
+    public init(
+        connection: any TransportConnection, configuration: Configuration, source: (any VideoSource)? = nil,
+        isBusy: @escaping @Sendable () -> Bool = { false },
+        now: @escaping @Sendable () -> UInt64 = { MediaTimestamp.hostNow.microseconds }
+    ) {
+        self.connection = connection
+        self.configuration = configuration
+        self.source = source
+        self.isBusy = isBusy
+        self.now = now
+        handshake = AgentHandshake(
+            configuration: .init(
+                minVersion: configuration.minVersion, maxVersion: configuration.maxVersion,
+                agentName: configuration.agentName, capabilities: configuration.capabilities,
+                sessionID: configuration.sessionID))
+        (events, eventContinuation) = AsyncStream.makeStream()
+    }
+
+    /// Serves the connection until it ends. Call once.
+    public func run() async -> SessionEndReason {
+        guard !started else { return endReason ?? .stopped }
+        started = true
+        if endReason == nil {
+            armHelloTimeout()
+            do {
+                for try await stream in connection.inboundStreams {
+                    // Each stream gets its own task, so a silent stream can't hold up the others.
+                    streamTasks.append(Task { await self.accept(stream) })
+                    if endReason != nil { break }
+                }
+            } catch {
+                // The connection ended; the reason, if any, is already recorded.
+            }
+        }
+
+        timeoutTask?.cancel()
+        graceTask?.cancel()
+        await connection.close(.normal)
+        // Closing ends every stream, so these finish promptly. Waiting (rather than cancelling)
+        // lets the control stream process a goodbye that was already received.
+        for task in streamTasks { await task.value }
+        await source?.stop()
+        let reason = endReason ?? .connectionLost
+        endReason = reason
+        eventContinuation.yield(.ended(reason))
+        eventContinuation.finish()
+        return reason
+    }
+
+    /// Ends the session, telling the viewer why. `run()` returns `.stopped`.
+    public func stop(reason: String = "stopped") async {
+        if endReason == nil { endReason = .stopped }
+        if let control {
+            try? await control.send(.bye(Bye(reason: reason)))
+        }
+        await connection.close(.normal)
+    }
+
+    // MARK: Streams
+
+    private func accept(_ stream: any TransportStream) async {
+        guard let kindByte = try? await stream.readKindByte() else { return }
+        switch StreamKind(rawValue: kindByte) {
+        case .control where control == nil:
+            let framed = FramedStream(stream)
+            control = framed
+            do {
+                for try await message in framed.controlMessages() {
+                    await handle(message)
+                    if endReason != nil, graceTask == nil { break }
+                }
+            } catch {
+                // A malformed message or a dropped stream both end the session.
+            }
+            // The control stream is the session: when it is over, so is everything else.
+            graceTask?.cancel()
+            if endReason == nil { endReason = .connectionLost }
+            await connection.close(.normal)
+        case .control:
+            await fail(Reject(code: .protocolError, message: "second control stream"))
+        default:
+            // A kind this build doesn't serve (input arrives in M2), or one it doesn't know:
+            // drain and ignore, never fail the connection.
+            while let chunk = try? await stream.receive(atMost: 64 * 1024), !chunk.endOfStream {}
+        }
+    }
+
+    // MARK: Messages
+
+    private func handle(_ message: ControlMessage) async {
+        switch message {
+        case .ping(let ping):
+            try? await control?.send(.pong(Pong(id: ping.id, sentAt: ping.sentAt, receivedAt: now())))
+        case .pong:
+            break
+        case .bye(let bye):
+            if endReason == nil { endReason = .peerSaidBye(bye.reason) }
+        default:
+            await perform(handshake.receive(message, busy: isBusy()))
+        }
+    }
+
+    private func perform(_ actions: [AgentHandshake.Action]) async {
+        for action in actions {
+            switch action {
+            case .send(let message):
+                try? await control?.send(message)
+            case .established(let hello, let version):
+                timeoutTask?.cancel()
+                client = hello
+                eventContinuation.yield(.established(hello, version: version))
+            case .startVideo(let request):
+                await startVideo(request)
+            case .forceKeyframe(let request):
+                await source?.requestKeyframe(request)
+            case .stats(let stats):
+                eventContinuation.yield(.stats(stats))
+            case .fail(let reject):
+                await fail(reject, alreadySent: true)
+            }
+        }
+    }
+
+    private func startVideo(_ request: StartVideo) async {
+        guard let source else {
+            _ = handshake.videoFailed()
+            eventContinuation.yield(.videoFailed("this agent has no video source"))
+            return
+        }
+        do {
+            let config = try await source.start(request)
+            await perform(handshake.videoStarted(config))
+            eventContinuation.yield(.videoStarted(config))
+        } catch {
+            _ = handshake.videoFailed()
+            eventContinuation.yield(.videoFailed(String(describing: error)))
+        }
+    }
+
+    /// Records the failure and closes: immediately for a timeout, otherwise after a short grace
+    /// so the reject message can reach the viewer first.
+    private func fail(_ reject: Reject, alreadySent: Bool = false) async {
+        if endReason == nil {
+            endReason = reject.code == .timeout ? .timedOut : .rejected(reject)
+        }
+        if reject.code == .timeout {
+            await connection.close(.normal)
+            return
+        }
+        if !alreadySent {
+            try? await control?.send(.reject(reject))
+        }
+        guard graceTask == nil else { return }
+        let grace = configuration.rejectGrace
+        let connection = connection
+        let code = Self.closeCode(for: reject.code)
+        graceTask = Task {
+            do { try await Task.sleep(for: grace) } catch { return }
+            await connection.close(code)
+        }
+    }
+
+    private static func closeCode(for code: Reject.Code) -> CloseCode {
+        switch code {
+        case .versionMismatch: .versionMismatch
+        case .busy: .busy
+        case .unauthorized: .unauthorized
+        default: .protocolError
+        }
+    }
+
+    // MARK: Timers
+
+    private func armHelloTimeout() {
+        let timeout = configuration.handshakeTimeout
+        timeoutTask = Task { [weak self] in
+            do { try await Task.sleep(for: timeout) } catch { return }
+            await self?.helloTimeoutFired()
+        }
+    }
+
+    private func helloTimeoutFired() async {
+        guard !Task.isCancelled else { return }
+        await perform(handshake.timedOut())
+    }
+}
