@@ -41,6 +41,9 @@ struct HostsView: View {
                         .font(.footnote.monospaced())
                         .foregroundStyle(.secondary)
                 }
+                #if DEBUG
+                IdentitySelfTestSection()
+                #endif
             }
             .navigationTitle("Remote Desktop")
         }

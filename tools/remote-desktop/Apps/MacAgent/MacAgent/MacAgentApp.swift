@@ -18,6 +18,9 @@ struct MacAgentApp: App {
             Task { await controller.setListening(true) }
         }
         #if DEBUG
+        if IdentitySelfTestRunner.isRequested {
+            Task { await IdentitySelfTestRunner.run() }
+        }
         if LoopbackSelfTest.isRequested {
             Task { await LoopbackSelfTest.run() }
         }

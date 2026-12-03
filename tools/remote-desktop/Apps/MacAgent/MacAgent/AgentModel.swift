@@ -30,6 +30,8 @@ final class AgentModel {
     /// The Mac's screen is locked.
     var screenLocked = false
     var fingerprint: String?
+    /// The pairing window's content; nil while it has nothing to show yet.
+    var pairing: PairingState?
     /// Tailscale (100.64.0.0/10) addresses of this Mac, for typing into the phone.
     var tailscaleAddresses: [String] = TailscaleAddresses.current()
 

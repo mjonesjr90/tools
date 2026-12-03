@@ -144,6 +144,15 @@ actor AgentController {
 
     /// Re-reads the permission, "Allow control", secure input and lock state (1 Hz while listening, and right
     /// after the menu changes something) and passes changes on to the session (M2-DESIGN §3.6–3.7).
+    /// Opens (or replaces) a pairing offer. Wired to `PairingAuthority` in M3 step 14.
+    func beginPairing() async {
+        await MainActor.run { model.pairing = .unavailable("Pairing is not wired up yet (M3 step 14).") }
+    }
+
+    func cancelPairing() async {
+        await MainActor.run { model.pairing = nil }
+    }
+
     func refreshInputStatus() async {
         let secureInput = IsSecureEventInputEnabled()
         let locked = Self.isScreenLocked()
