@@ -846,3 +846,22 @@ archive changes; they are not part of these steps.
   passed it. Both expose `codec` (optional, known after the first keyframe). A delta frame of another codec
   than the current format throws `missingFormatDescription`, so the sink asks for a keyframe.
 - `H264Encoder` is a deprecated typealias: the Mac app builds with two deprecation warnings until step 6.
+
+**Step 4 (`RateController`).**
+
+- `init(limits:tuning:)`, not `init(limits:frameInterval:)`. The frame interval follows the controller's own
+  `rate.fps`, and the frame-rate rule needs the picture size, so **`Limits` has `pixelCount`** (pixels of the
+  stream at scale 1). A changed `pixelCount` in `setLimits` means a new stream: scale 1, keyframe grace.
+- The constants are `RateController.Tuning` (a public struct, `controller.tuning`).
+- **Keyframe grace**, not in §4.2: nothing is judged for 2 s after a keyframe is expected (stream start, a
+  resolution step, `keyframeExpected(at:)` for one the client asked for). A keyframe is 200+ KiB (§3.1) and on a
+  slow link looks exactly like overuse.
+- **A cut uses `max(delivered, 0.5 × target)`** as what the link carried. With plain `delivered`, the first busy
+  interval after a still screen (almost nothing sent in the last second) would throw the bitrate to the floor
+  whatever the link can do. One cut therefore never goes below 0.375 × the target; a link that really collapsed
+  gets there in the next cut, 1.5 s later.
+- "Overuse for 5 s" at the floor means: overuse intervals with gaps of at most 2 s, spanning 5 s.
+- An encoder that reports dropped frames counts as using its budget (for the 70 % rule).
+- The start frame rate is the full rate unless the start bitrate is under the 0.012 bit/px mark. "Relay and Low
+  Data Mode start at 30" is therefore the session's job: it passes `maxFps: 30` for those (steps 8 and 13).
+- `Sample.rttMs` is carried for the log; no rule uses it. `State.floor` wins over `backoff`.
