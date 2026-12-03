@@ -688,6 +688,20 @@ Recommendation first in each.
    (a) **Not in M4**: pinch-zoom with follow-the-cursor first, decide after using it — recommended; (b) add a
    toolbar option now.
 
+### Owner answers (2026-12-03)
+
+All seven went with the recommendation.
+
+| # | Answer |
+|---|---|
+| 1 | (a) Update and relaunch the agent remotely, using the guarded procedure (self-test, automatic rollback to M3, never mid-session). `scripts/deploy-agent.sh` comes before the first deploy. |
+| 2 | (a) `NSCursor.currentSystem`, with the arrow fallback. |
+| 3 | (a) 8 Mbit/s on cellular, 1.5 Mbit/s in Low Data Mode, with a setting. |
+| 4 | (a) HEVC when both sides can, with an "H.264 only" switch. |
+| 5 | (a) 20 s warm capture. |
+| 6 | (a) TestFlight setup pulled forward from M11 as its own task, in parallel with half A. Signing and App Store Connect changes go to the owner first. |
+| 7 | (a) Not in M4. |
+
 ## 12. What was verified, and how
 
 **Read in the Xcode 27.2 SDK headers / swiftinterfaces:** `kVTVideoEncoderSpecification_EnableLowLatencyRateControl`
