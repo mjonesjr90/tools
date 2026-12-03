@@ -15,9 +15,19 @@ let package = Package(
         .library(name: "RDInput", targets: ["RDInput"]),
         .library(name: "RDSession", targets: ["RDSession"]),
     ],
+    dependencies: [
+        // Exact pins: these make the device certificates (docs/M3-DESIGN.md §2.1).
+        .package(url: "https://github.com/apple/swift-certificates.git", exact: "1.21.2"),
+        .package(url: "https://github.com/apple/swift-asn1.git", exact: "1.7.6"),
+    ],
     targets: [
         .target(name: "RDProtocol"),
-        .target(name: "RDSecurity"),
+        .target(
+            name: "RDSecurity",
+            dependencies: [
+                .product(name: "X509", package: "swift-certificates"),
+                .product(name: "SwiftASN1", package: "swift-asn1"),
+            ]),
         .target(name: "RDTransport", dependencies: ["RDProtocol", "RDSecurity"]),
         .target(name: "RDMedia"),
         .target(name: "RDInput", dependencies: ["RDProtocol"]),
@@ -29,7 +39,10 @@ let package = Package(
             dependencies: ["RDTransport", "RDSecurity"],
             resources: [.copy("Fixtures")]
         ),
-        .testTarget(name: "RDSecurityTests", dependencies: ["RDSecurity"], resources: [.copy("Fixtures")]),
+        .testTarget(
+            name: "RDSecurityTests",
+            dependencies: ["RDSecurity", .product(name: "X509", package: "swift-certificates")],
+            resources: [.copy("Fixtures")]),
         .testTarget(name: "RDMediaTests", dependencies: ["RDMedia"]),
         .testTarget(name: "RDInputTests", dependencies: ["RDInput", "RDProtocol"]),
         .testTarget(

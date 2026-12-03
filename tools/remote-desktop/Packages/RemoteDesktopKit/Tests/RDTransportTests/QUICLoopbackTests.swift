@@ -1,6 +1,6 @@
 import Foundation
 import RDProtocol
-import RDSecurity
+@_spi(Insecure) import RDSecurity
 import Synchronization
 import Testing
 @testable import RDTransport

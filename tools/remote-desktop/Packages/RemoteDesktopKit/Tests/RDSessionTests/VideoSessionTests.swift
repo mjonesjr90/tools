@@ -1,7 +1,7 @@
 import Foundation
 import RDMedia
 import RDProtocol
-import RDSecurity
+@_spi(Insecure) import RDSecurity
 import RDTransport
 import Testing
 @testable import RDSession

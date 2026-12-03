@@ -26,3 +26,6 @@ __pycache__/
 .env
 # Test-only TLS identities (fixture passphrase, never used outside tests)
 !tools/remote-desktop/Packages/RemoteDesktopKit/Tests/**/Fixtures/*.p12
+# Pinned transitive versions for remote-desktop (swift-certificates, swift-asn1, swift-crypto)
+!tools/remote-desktop/Packages/RemoteDesktopKit/Package.resolved
+!tools/remote-desktop/RemoteDesktop.xcworkspace/xcshareddata/swiftpm/Package.resolved

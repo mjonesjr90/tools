@@ -1,6 +1,6 @@
 import Foundation
 import Testing
-@testable import RDSecurity
+@_spi(Insecure) @testable import RDSecurity
 
 enum Fixture {
     /// Fixture-only passphrase for the committed test identity. Never used outside tests.
