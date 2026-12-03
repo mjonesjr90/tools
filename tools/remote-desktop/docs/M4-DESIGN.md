@@ -898,3 +898,12 @@ archive changes; they are not part of these steps.
   `InMemoryTransport.Options.bytesPerSecond` / `latency` wrap both ends in it.
 - A `stopVideo` that crossed a newer `startVideo` no longer stops the new stream (a stale flag in the start loop).
 - The constants are untuned: tuning needs the Mac app's source (step 6) and real links.
+
+**Step 6 (Mac app).**
+- `ScreenVideoSource` uses `VideoEncoder` with the negotiated codec, falling back to H.264 if the HEVC encoder can't be made. It starts at `request.maxBitrate`, caps above 5 MP at 30 fps, fills the four `VideoConfig` size fields and `cursor`, and calls `leave(abandoned: true)` on drops.
+- `setRate` changes the encoder and `SCStreamConfiguration.minimumFrameInterval` through `updateConfiguration`.
+- The agent advertises `["hevc", "h264"]` when HEVC encoding is supported and runs `.adaptive()`. `-rd.rateControl fixed` turns rate control off.
+- The menu's stats line shows sent Mbit/s, codec, fps, relay and scale, with the viewer's latency on a second line. `-rd.rateLog YES` writes `rate.csv`.
+- Deviation: the loopback viewer got no codec or link pickers. The self-test takes `-rd.selfTestCodec`, `-rd.selfTestLink wifi|5g|5g-poor|relay` and `-rd.selfTestSeconds` instead, and logs each `AgentStats` line. It runs the agent through `ThrottledTransport`.
+- `-rd.noListen YES` keeps a second copy of the agent off the port. An argument like `-rd.listening NO` arrives as a string, so `restoreListening` ignored it.
+- Checked on this Mac with the screen locked: HEVC and H.264 loopback streams at about 45 fps, and a 5G-poor link adds the expected 60 ms. The rate controller wasn't exercised, because the lock screen gives about 0.4 Mbit/s, below every limit. Backoff on a real link waits for the phone.

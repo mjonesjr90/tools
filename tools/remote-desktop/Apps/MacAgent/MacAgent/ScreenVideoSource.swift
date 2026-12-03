@@ -6,7 +6,8 @@ import RDProtocol
 import RDSession
 import ScreenCaptureKit
 
-/// Captures one display with ScreenCaptureKit and encodes it with `H264Encoder` (M1-DESIGN §4.1–4.3).
+/// Captures one display with ScreenCaptureKit and encodes it with `VideoEncoder` (M1-DESIGN §4.1–4.3),
+/// H.264 or HEVC as negotiated, at the rate the session's rate controller sets (M4-DESIGN §3, §4).
 ///
 /// All mutable state, including the non-Sendable encoder, lives on `queue`, which is also the
 /// ScreenCaptureKit sample-handler queue, so frames are encoded in capture order without hops.
@@ -35,7 +36,8 @@ final class ScreenVideoSource: NSObject, VideoSource, @unchecked Sendable {
 
     // Confined to `queue`.
     private var stream: SCStream?
-    private var encoder: H264Encoder?
+    private var configuration: SCStreamConfiguration?
+    private var encoder: VideoEncoder?
     private var gate: FrameGate?
     private var continuation: AsyncStream<EncodedFrame>.Continuation?
     private var lastPixelBuffer: CVPixelBuffer?
@@ -57,9 +59,11 @@ final class ScreenVideoSource: NSObject, VideoSource, @unchecked Sendable {
         guard let display = content.displays.first(where: { $0.displayID == displayID }) else {
             throw Failure.displayNotFound(displayID)
         }
-        let (width, height) = Self.fit(display: displayID, maxWidth: request.maxWidth, maxHeight: request.maxHeight)
-        let fps = max(1, min(request.fps, 60))
-        let encoder = try H264Encoder(configuration: .init(width: width, height: height, fps: fps))
+        let size = Self.size(of: displayID)
+        let (width, height) = Self.fit(size, maxWidth: request.maxWidth, maxHeight: request.maxHeight)
+        // Above 5 megapixels the encoder can't keep 60 fps (M4-DESIGN §3.1).
+        let fps = max(1, min(request.fps, width * height > 5_000_000 ? 30 : 60))
+        let encoder = try Self.makeEncoder(request: request, width: width, height: height, fps: fps)
 
         let configuration = SCStreamConfiguration()
         configuration.width = width
@@ -67,7 +71,7 @@ final class ScreenVideoSource: NSObject, VideoSource, @unchecked Sendable {
         configuration.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
         configuration.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(fps))
         configuration.queueDepth = 5
-        configuration.showsCursor = true          // M4 sends the cursor separately
+        configuration.showsCursor = request.cursor != "local"   // M4 step 12 draws it on the client
         configuration.capturesAudio = false       // M8
         configuration.colorSpaceName = CGColorSpace.sRGB
 
@@ -83,12 +87,17 @@ final class ScreenVideoSource: NSObject, VideoSource, @unchecked Sendable {
             if started { epoch &+= 1 }
             started = true
             self.stream = newStream
+            self.configuration = configuration
             self.encoder = encoder
             self.gate = gate
             self.continuation = continuation
             keyframePending = true
-            let config = VideoConfig(epoch: epoch, width: width, height: height, fps: fps,
-                                     bitrate: encoder.configuration.bitrate, displayID: displayID)
+            let config = VideoConfig(
+                epoch: epoch, codec: encoder.configuration.codec.rawValue, width: width, height: height, fps: fps,
+                bitrate: encoder.configuration.bitrate, displayID: displayID,
+                displayWidthPoints: size.points.width, displayHeightPoints: size.points.height,
+                nativeWidth: size.pixels.width, nativeHeight: size.pixels.height,
+                cursor: configuration.showsCursor ? "video" : "local")
             return (old, config)
         }
         try? await oldStream?.stopCapture()
@@ -103,6 +112,22 @@ final class ScreenVideoSource: NSObject, VideoSource, @unchecked Sendable {
             if let lastPixelBuffer {
                 encodeLocked(lastPixelBuffer, timestamp: .hostNow)
             }
+        }
+    }
+
+    func setRate(bitrate: Int, fps: Int) async {
+        let change: (SCStream, SCStreamConfiguration)? = queue.sync {
+            guard let encoder, let stream, let configuration = self.configuration else { return nil }
+            try? encoder.setBitrate(bitrate)
+            let fps = max(1, min(fps, 60))
+            guard fps != encoder.configuration.fps else { return nil }
+            try? encoder.setFrameRate(fps)
+            configuration.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(fps))
+            return (stream, configuration)
+        }
+        // The capture rate follows too, so frames that would only be refused aren't captured at all.
+        if let (stream, configuration) = change {
+            try? await stream.updateConfiguration(configuration)
         }
     }
 
@@ -126,6 +151,7 @@ final class ScreenVideoSource: NSObject, VideoSource, @unchecked Sendable {
         continuation = nil
         gate = nil
         stream = nil
+        configuration = nil
         lastPixelBuffer = nil
     }
 
@@ -152,11 +178,11 @@ final class ScreenVideoSource: NSObject, VideoSource, @unchecked Sendable {
                 case .frame(let frame):
                     if case .terminated = continuation.yield(frame) { gate.leave() }
                 case .dropped, .failed:
-                    gate.leave()
+                    gate.leave(abandoned: true)
                 }
             }
         } catch {
-            gate.leave()
+            gate.leave(abandoned: true)
             keyframePending = true
         }
     }
@@ -168,11 +194,36 @@ final class ScreenVideoSource: NSObject, VideoSource, @unchecked Sendable {
         return SCFrameStatus(rawValue: raw)
     }
 
-    /// The display's native pixel size, fitted into the client's box, rounded down to even numbers.
-    private static func fit(display: CGDirectDisplayID, maxWidth: Int, maxHeight: Int) -> (Int, Int) {
+    /// The negotiated codec at the session's start bitrate; H.264 if the HEVC encoder can't be made.
+    private static func makeEncoder(request: StartVideo, width: Int, height: Int, fps: Int) throws -> VideoEncoder {
+        let codec = VideoCodec(rawValue: request.codec) ?? .h264
+        let configuration = VideoEncoder.Configuration(codec: codec, width: width, height: height, fps: fps,
+                                                       bitrate: request.maxBitrate)
+        do {
+            return try VideoEncoder(configuration: configuration)
+        } catch where codec != .h264 {
+            var fallback = configuration
+            fallback.codec = .h264
+            return try VideoEncoder(configuration: fallback)
+        }
+    }
+
+    struct DisplaySize {
+        var points: (width: Int, height: Int)
+        var pixels: (width: Int, height: Int)
+    }
+
+    /// The display's size in points and its native pixel size.
+    static func size(of display: CGDirectDisplayID) -> DisplaySize {
         let mode = CGDisplayCopyDisplayMode(display)
-        let nativeWidth = mode?.pixelWidth ?? CGDisplayPixelsWide(display)
-        let nativeHeight = mode?.pixelHeight ?? CGDisplayPixelsHigh(display)
+        let points = (mode?.width ?? CGDisplayPixelsWide(display), mode?.height ?? CGDisplayPixelsHigh(display))
+        let pixels = (mode?.pixelWidth ?? points.0, mode?.pixelHeight ?? points.1)
+        return DisplaySize(points: (points.0, points.1), pixels: (pixels.0, pixels.1))
+    }
+
+    /// The native pixel size fitted into the client's box, rounded down to even numbers.
+    private static func fit(_ size: DisplaySize, maxWidth: Int, maxHeight: Int) -> (Int, Int) {
+        let (nativeWidth, nativeHeight) = size.pixels
         let scale = min(1, Double(maxWidth) / Double(nativeWidth), Double(maxHeight) / Double(nativeHeight))
         let even = { (value: Double) in max(2, Int(value) & ~1) }
         return (even(Double(nativeWidth) * scale), even(Double(nativeHeight) * scale))

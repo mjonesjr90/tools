@@ -3,6 +3,7 @@ import CoreGraphics
 import AppKit
 import Foundation
 import OSLog
+import RDMedia
 import RDProtocol
 import RDSecurity
 import RDSession
@@ -33,6 +34,11 @@ actor AgentController {
     private let inputSink = CGEventSink()
     /// Keeps the display on while a viewer is connected.
     private let displayWake = DisplayWake()
+    /// The two halves of the menu's stats line: the agent's view of the link, and the viewer's latency.
+    private var linkStats: String?
+    private var viewerStats: String?
+    private var streamCodec = "h264"
+    private let rateLog = RateLog.isRequested ? RateLog() : nil
 
     private struct Core {
         let identity: DeviceIdentity
@@ -257,9 +263,7 @@ actor AgentController {
         let busy = session != nil
         let session = AgentSession(
             connection: connection,
-            configuration: .init(
-                agentName: Self.macName,
-                capabilities: Capabilities(maxVideoWidth: 3840, maxVideoHeight: 2160)),
+            configuration: Self.sessionConfiguration(),
             source: busy ? nil : ScreenVideoSource(),
             inputSink: busy ? nil : inputSink,
             isBusy: { busy })
@@ -282,8 +286,15 @@ actor AgentController {
                 await self.handle(event, device: device, busy: busy)
             }
         }
+        let rates = Task {
+            guard !busy else { return }
+            for await stats in session.agentStats {
+                await self.show(stats)
+            }
+        }
         let reason = await session.run()
         await events.value
+        rates.cancel()
         if !busy, self.session === session {
             let seconds = Int(Date.now.timeIntervalSince(sessionStarted ?? .now))
             await connectionLog.record(.sessionEnded(device: device.name, reason: String(describing: reason),
@@ -292,6 +303,8 @@ actor AgentController {
             sessionDevice = nil
             sessionStarted = nil
             displayWake.release()
+            linkStats = nil
+            viewerStats = nil
             await update {
                 $0.viewer = nil
                 $0.connectedSince = nil
@@ -313,20 +326,56 @@ actor AgentController {
                 $0.lastEvent = "Viewer connected, protocol v\(version)"
             }
         case .videoStarted(let config) where !busy:
-            await update { $0.lastEvent = "Streaming \(config.width)×\(config.height) at \(config.fps) fps" }
+            streamCodec = config.codec
+            await update {
+                $0.lastEvent = "Streaming \(config.width)×\(config.height) \(Self.codecName(config.codec)) at \(config.fps) fps"
+            }
         case .videoFailed(let message) where !busy:
             await update { $0.lastEvent = "Video failed: \(message)" }
         case .ended(let reason) where !busy:
             await update { $0.lastEvent = "Session ended: \(reason)" }
         case .stats(let stats) where !busy:
-            await update {
-                $0.stats = String(format: "%.0f ms latency · %.0f ms RTT · %llu frames", stats.latencyMs, stats.rttMs, stats.framesDisplayed)
-            }
+            viewerStats = String(format: "%.0f ms latency · %.0f ms RTT", stats.latencyMs, stats.rttMs)
+            await publishStats()
         case .ended:
             await update { $0.lastEvent = busy ? "Refused a second viewer" : "Session ended" }
         default:
             break
         }
+    }
+
+    // MARK: - Rate control (M4-DESIGN §4)
+
+    /// Adaptive rate control and the codecs this Mac can encode. `-rd.rateControl fixed` turns rate
+    /// control off (the M3 behaviour), for comparing on a device.
+    static func sessionConfiguration() -> AgentSession.Configuration {
+        var configuration = AgentSession.Configuration(
+            agentName: macName,
+            capabilities: Capabilities(videoCodecs: encodableCodecs, maxVideoWidth: 3840, maxVideoHeight: 2160))
+        configuration.rateControl = UserDefaults.standard.string(forKey: "rd.rateControl") == "fixed"
+            ? .fixed : .adaptive()
+        return configuration
+    }
+
+    /// Most preferred first (owner decision M4 Q4: HEVC when both sides can).
+    static let encodableCodecs: [String] =
+        (VideoEncoder.isSupported(.hevc) ? [VideoCodec.hevc.rawValue] : []) + [VideoCodec.h264.rawValue]
+
+    private static func codecName(_ codec: String) -> String { codec == "hevc" ? "HEVC" : "H.264" }
+
+    private func show(_ stats: AgentStats) async {
+        rateLog?.write(stats)
+        var parts = [String(format: "%.1f Mbit/s", Double(stats.sentBitrate) / 1_000_000),
+                     "\(Self.codecName(streamCodec)) \(Int(stats.encodedFps.rounded())) fps"]
+        if stats.path == .relay { parts.append("relay \(stats.relayRegion ?? "")".trimmingCharacters(in: .whitespaces)) }
+        if stats.scale < 1 { parts.append("\(Int(stats.scale * 100))% size") }
+        linkStats = parts.joined(separator: " · ")
+        await publishStats()
+    }
+
+    private func publishStats() async {
+        let line = [linkStats, viewerStats].compactMap(\.self).joined(separator: "\n")
+        await update { $0.stats = line.isEmpty ? nil : line }
     }
 
     // MARK: - Pairing, revoke, Disconnect All

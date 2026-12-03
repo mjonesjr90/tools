@@ -16,7 +16,9 @@ struct MacAgentApp: App {
         self.controller = controller
         // Owner decision M3 Q4: the remembered Listening switch, else on once a device is paired.
         // `-rd.listenAtLaunch YES` forces it on for testing.
-        if UserDefaults.standard.bool(forKey: "rd.listenAtLaunch") {
+        // `-rd.noListen YES` keeps a second copy (a test build next to the installed agent) off the port.
+        if UserDefaults.standard.bool(forKey: "rd.noListen") {
+        } else if UserDefaults.standard.bool(forKey: "rd.listenAtLaunch") {
             Task { await controller.setListening(true) }
         } else {
             Task { await controller.restoreListening() }
