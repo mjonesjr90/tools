@@ -129,6 +129,65 @@ import Testing
         #expect(cut?.bitrate == 3_000_000)
     }
 
+    /// From a real `rate.csv` (M3 phone, mostly a still screen, RTT about 75 ms): after ten still
+    /// seconds one 26 KiB frame took 113 ms to send, later another took 73 ms. The first cut the
+    /// target from 2.33 to 0.87 Mbit/s and the second took it to the floor, where a still screen
+    /// kept it for over a minute.
+    @Test func aSlowSendOnAStillScreenDoesNotCollapseTheBitrate() {
+        let start = 2_331_936
+        func trace(rttMs: Double?) -> Run {
+            var run = Run(Self.limits(start: start, maxFps: 30))
+            run.run(seconds: 10, used: 0) { $0.rttMs = rttMs }
+            run.tick(used: 0) {
+                $0.sentBytes = 210_824 / 8
+                $0.framesOffered = 1
+                $0.sendDelayMs = 113
+                $0.rttMs = rttMs
+            }
+            run.run(seconds: 27, used: 0) { $0.rttMs = rttMs }
+            run.tick(used: 0) {
+                $0.sentBytes = 246_832 / 8
+                $0.framesOffered = 5
+                $0.sendDelayMs = 73
+                $0.rttMs = rttMs
+            }
+            run.run(seconds: 30, used: 0) { $0.rttMs = rttMs }
+            return run
+        }
+        // With the round-trip time known, a send that took about one round trip is not overuse.
+        #expect(trace(rttMs: 75).changes.isEmpty)
+        // Without it both count, but each cuts from the target: the sender was not busy, so the
+        // little that was delivered says nothing about the link.
+        let blind = trace(rttMs: nil)
+        #expect(blind.changes.map(\.bitrate) == [Int(0.75 * Double(start)), Int(0.75 * Double(Int(0.75 * Double(start))))])
+        #expect(blind.controller.state != .floor)
+    }
+
+    @Test func aSlowSendWhileBusyCutsFromWhatWasDelivered() {
+        var run = Run(Self.limits(max: 8_000_000, start: 8_000_000))
+        run.run(seconds: 2.5, used: 0.8)
+        let cut = run.tick(used: 0.8) {
+            $0.sendDelayMs = 300
+            $0.rttMs = 75
+        }
+        #expect(cut?.bitrate == Int(0.75 * 0.8 * 8_000_000))
+        #expect(run.controller.lastReason == "send delay 300 ms")
+    }
+
+    @Test func theRoundTripTimeRaisesTheSendDelayLimit() {
+        var run = Run(Self.limits(start: 8_000_000, maxFps: 30))
+        run.run(seconds: 3) {
+            $0.sendDelayMs = 140
+            $0.rttMs = 75
+        }
+        #expect(run.bitrate >= 8_000_000)
+        run.tick {
+            $0.sendDelayMs = 145
+            $0.rttMs = 75
+        }
+        #expect(run.bitrate < 8_000_000)
+    }
+
     @Test func holdOffTimersAfterADecrease() {
         var run = Run(Self.limits(max: 8_000_000, start: 8_000_000))
         run.run(seconds: 2.5)

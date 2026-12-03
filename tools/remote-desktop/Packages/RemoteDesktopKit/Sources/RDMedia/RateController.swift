@@ -26,7 +26,8 @@ public struct VideoRate: Sendable, Equatable {
 /// The rules, in short:
 /// - **Overuse** in an interval: too many captures refused, a send that took too long, the
 ///   client's latency well above its recent minimum, or too many retransmitted bytes.
-/// - **Decrease** on overuse to 0.75 × what the link actually carried, then hold.
+/// - **Decrease** on overuse to 0.75 × what the link actually carried if the sender was busy
+///   (so that is known), else to 0.75 × the target; then hold.
 /// - **Increase** after a quiet second, but only while the encoder is using the target: fast
 ///   (`rampUp`) until the first overuse or the ceiling, slowly (`steady`) afterwards.
 /// - **Frame rate** halves when the bitrate is too low for the picture at full rate.
@@ -76,7 +77,7 @@ public struct RateController: Sendable {
         public var sendDelayMs: Double
         /// Capture-to-display latency from the client. Set only in the interval a `ClientStats` arrived.
         public var clientLatencyMs: Double?
-        /// Round-trip time, from the client's stats or the transport. Carried for the log; no rule uses it yet.
+        /// Round-trip time, from the client's stats or the transport. Raises the send-delay threshold.
         public var rttMs: Double?
         /// Retransmitted bytes as a share of bytes sent, when the transport reports it.
         public var retransmitFraction: Double?
@@ -113,9 +114,13 @@ public struct RateController: Sendable {
         /// Overuse: more than this share of offered captures refused, with at least `minFramesOffered` offered.
         public var refusedShare = 0.15
         public var minFramesOffered = 4
-        /// Overuse: a send delay above `max(sendDelayFrames` frame intervals, `minSendDelayMs)`.
+        /// Overuse: a send delay above `max(sendDelayFrames` frame intervals, `minSendDelayMs)`
+        /// plus `sendDelayRttShare` × the round-trip time, when that is known: the first large
+        /// frame after a still screen needs a round trip to get through an idle connection, and
+        /// that says nothing about the link's rate.
         public var sendDelayFrames = 2.0
         public var minSendDelayMs = 40.0
+        public var sendDelayRttShare = 1.0
         /// Overuse: client latency more than `max(latencyRiseMs, latencyRiseShare × minimum)` above
         /// its minimum over `latencyWindow`.
         public var latencyRiseMs = 60.0
@@ -124,10 +129,13 @@ public struct RateController: Sendable {
         /// Overuse: more than this share of bytes retransmitted.
         public var retransmitShare = 0.05
 
-        /// Decrease to this share of what the link delivered over the last second…
+        /// Decrease to this share of what the link carried over the last second, or of the target
+        /// when the last second does not say what the link can carry.
         public var decreaseFactor = 0.75
-        /// …where "delivered" counts as at least this share of the target, so one bad interval
-        /// right after a quiet screen cannot throw the bitrate to the floor.
+        /// What was delivered counts as the link's rate only if it is at least this share of the
+        /// target (the sender was busy), or captures were refused (then it counts as at least this
+        /// share). A slow send on a still screen, where a fraction of the target was sent, cuts
+        /// from the target: one such hiccup must not throw the bitrate to the floor.
         public var deliveredFloorShare = 0.5
         /// After a decrease: no further decrease for this long (the encoder needs about 0.5 s to follow)…
         public var decreaseHoldOff: Duration = .milliseconds(1500)
@@ -246,10 +254,10 @@ public struct RateController: Sendable {
         }
 
         if now >= graceUntil {
-            if let reason = overuse(in: sample) {
+            if let overuse = overuse(in: sample) {
                 lastOveruseAt = now
                 leftRampUp = true
-                decrease(at: now, reason: reason)
+                decrease(at: now, reason: overuse.reason, gateRefused: overuse.gateRefused)
                 stepScaleDownIfStuck(at: now)
             } else {
                 increase(at: now, sample: sample)
@@ -277,12 +285,25 @@ public struct RateController: Sendable {
         return Double(sent.reduce(0) { $0 + $1.bytes }) * 8 / span
     }
 
-    private func overuse(in sample: Sample) -> String? {
+    /// - Returns: Why, and whether captures were refused (the pipeline was certainly backed up).
+    private func overuse(in sample: Sample) -> (reason: String, gateRefused: Bool)? {
+        if let reason = gateOveruse(in: sample) { return (reason, true) }
+        if let reason = otherOveruse(in: sample) { return (reason, false) }
+        return nil
+    }
+
+    private func gateOveruse(in sample: Sample) -> String? {
         if sample.framesOffered >= tuning.minFramesOffered {
             let share = Double(sample.framesRefused) / Double(sample.framesOffered)
             if share > tuning.refusedShare { return "gate \(Int((share * 100).rounded()))% refused" }
         }
-        let delayLimit = max(tuning.sendDelayFrames * 1000 / Double(rate.fps), tuning.minSendDelayMs)
+        return nil
+    }
+
+    private func otherOveruse(in sample: Sample) -> String? {
+        let delayLimit =
+            max(tuning.sendDelayFrames * 1000 / Double(rate.fps), tuning.minSendDelayMs)
+            + tuning.sendDelayRttShare * max(sample.rttMs ?? 0, 0)
         if sample.sendDelayMs > delayLimit { return "send delay \(Int(sample.sendDelayMs.rounded())) ms" }
         if let latency = sample.clientLatencyMs, let minimum = latencies.map(\.ms).min() {
             let rise = latency - minimum
@@ -296,11 +317,14 @@ public struct RateController: Sendable {
         return nil
     }
 
-    private mutating func decrease(at now: Duration, reason: String) {
+    private mutating func decrease(at now: Duration, reason: String, gateRefused: Bool) {
         guard rate.bitrate > limits.minBitrate else { return }
         if let lastDecreaseAt, now - lastDecreaseAt < tuning.decreaseHoldOff { return }
         let target = Double(rate.bitrate)
-        let carried = min(target, max(delivered(at: now), tuning.deliveredFloorShare * target))
+        // What was delivered is the link's rate only if the link was what held the sender back.
+        let delivered = delivered(at: now)
+        let busy = tuning.deliveredFloorShare * target
+        let carried = gateRefused ? min(target, max(delivered, busy)) : (delivered >= busy ? min(target, delivered) : target)
         rate.bitrate = max(limits.minBitrate, Int(tuning.decreaseFactor * carried))
         lastDecreaseAt = now
         lastReason = reason

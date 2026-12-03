@@ -907,3 +907,16 @@ archive changes; they are not part of these steps.
 - Deviation: the loopback viewer got no codec or link pickers. The self-test takes `-rd.selfTestCodec`, `-rd.selfTestLink wifi|5g|5g-poor|relay` and `-rd.selfTestSeconds` instead, and logs each `AgentStats` line. It runs the agent through `ThrottledTransport`.
 - `-rd.noListen YES` keeps a second copy of the agent off the port. An argument like `-rd.listening NO` arrives as a string, so `restoreListening` ignored it.
 - Checked on this Mac with the screen locked: HEVC and H.264 loopback streams at about 45 fps, and a 5G-poor link adds the expected 60 ms. The rate controller wasn't exercised, because the lock screen gives about 0.4 Mbit/s, below every limit. Backoff on a real link waits for the phone.
+
+**Rate controller fix after the first real `rate.csv`** (M3 phone, mostly a still screen, RTT about 75 ms).
+
+- What happened: two single frames (about 26 KiB each, the first after ten still seconds) took 113 ms and 73 ms
+  to send. Each counted as overuse and cut to 0.375 × the target (0.75 × the "at least half" floor), so two
+  hiccups took 2.33 Mbit/s to the 0.4 floor, where a still screen (never 70 % use) kept it. Decreases did not
+  fire on empty intervals: the `reason` column is the reason of the last change and stays until the next one.
+- **The cut uses what was delivered only when that says something about the link**: captures were refused, or
+  at least half the target was delivered in the last second. Otherwise it cuts from the target (× 0.75).
+- **The send-delay threshold adds the round-trip time** when it is known (`Tuning.sendDelayRttShare`, 1.0): a
+  large frame on an idle connection needs about one round trip, whatever the link's rate. With the trace's RTT
+  neither spike is overuse; `aSlowSendOnAStillScreenDoesNotCollapseTheBitrate` replays it both ways.
+- Not changed: a still screen at a low target still does not grow by itself.
