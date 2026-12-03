@@ -1,6 +1,7 @@
 import CoreGraphics
 import Foundation
 import Observation
+import RDSecurity
 
 /// What the menu shows. Updated only by `AgentController`.
 @MainActor @Observable
@@ -15,8 +16,17 @@ final class AgentModel {
     }
 
     var listening: Listening = .off
-    /// The connected viewer, e.g. "Malcom's iPhone (iPhone)".
+    /// The connected device's paired name.
     var viewer: String?
+    var connectedSince: Date?
+    /// Devices allowed to connect, oldest pairing first.
+    var pairedDevices: [PairedDevice] = []
+    /// The agent's key fell back to software (no Secure Enclave / data-protection Keychain).
+    var keyInSoftware = false
+    /// The last connection's `tailscale whois` check could not run.
+    var identityCheckUnavailable = false
+    /// Owner decision M3 Q2: refuse connections when `tailscale whois` can't run. Persisted by the controller.
+    var requireIdentityCheck = UserDefaults.standard.bool(forKey: "rd.requireTailscaleIdentity")
     var lastEvent: String?
     /// The viewer's latest stats line while streaming.
     var stats: String?
@@ -40,7 +50,13 @@ final class AgentModel {
         case .off: "Not listening"
         case .starting: "Starting…"
         case .waitingForTailscale: "Waiting for Tailscale"
-        case .on(let addresses, _): viewer.map { "Connected: \($0)" } ?? "Listening on \(addresses.joined(separator: ", "))"
+        case .on(let addresses, _):
+            if let viewer {
+                connectedSince.map { "Connected: \(viewer) since \($0.formatted(date: .omitted, time: .shortened))" }
+                    ?? "Connected: \(viewer)"
+            } else {
+                "Listening on \(addresses.joined(separator: ", "))"
+            }
         case .failed(let message): "Error: \(message)"
         }
     }

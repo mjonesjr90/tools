@@ -1,4 +1,5 @@
 import RDProtocol
+import RDSecurity
 import RDTransport
 import SwiftUI
 
@@ -13,9 +14,12 @@ struct MacAgentApp: App {
         _model = State(initialValue: model)
         let controller = AgentController(model: model)
         self.controller = controller
-        // Off by default (no auth until M3). For local testing only: `-rd.listenAtLaunch YES`.
+        // Owner decision M3 Q4: the remembered Listening switch, else on once a device is paired.
+        // `-rd.listenAtLaunch YES` forces it on for testing.
         if UserDefaults.standard.bool(forKey: "rd.listenAtLaunch") {
             Task { await controller.setListening(true) }
+        } else {
+            Task { await controller.restoreListening() }
         }
         #if DEBUG
         if IdentitySelfTestRunner.isRequested {
@@ -37,6 +41,11 @@ struct MacAgentApp: App {
         MenuBarExtra("Remote Desktop", systemImage: menuSymbol) {
             AgentMenu(model: model, controller: controller)
         }
+        Window("Pair New Device", id: PairingWindow.windowID) {
+            PairingWindow(model: model, controller: controller)
+        }
+        .windowResizability(.contentSize)
+        .defaultLaunchBehavior(.suppressed)
         #if DEBUG
         Window("Loopback Viewer", id: LoopbackViewer.windowID) {
             LoopbackViewer()
@@ -82,10 +91,29 @@ struct AgentMenu: View {
         }
     }
 
+    private var requireIdentityCheck: Binding<Bool> {
+        Binding { model.requireIdentityCheck } set: { on in
+            model.requireIdentityCheck = on
+            Task { await controller.setRequireIdentityCheck(on) }
+        }
+    }
+
+    private var canDisconnectAll: Bool {
+        if model.viewer != nil || model.pairing != nil { return true }
+        if case .off = model.listening { return false }
+        return true
+    }
+
     var body: some View {
         Text(model.statusLine)
         if model.viewer != nil {
             Text(controlLine)
+        }
+        if model.identityCheckUnavailable {
+            Text("⚠︎ Identity check unavailable (tailscale whois could not run)")
+        }
+        if model.keyInSoftware {
+            Text("⚠︎ Key stored in software, not the Secure Enclave")
         }
         if let lastEvent = model.lastEvent {
             Text(lastEvent)
@@ -93,8 +121,30 @@ struct AgentMenu: View {
         if let stats = model.stats {
             Text(stats)
         }
-        Toggle("Listening (Tailscale only, no pairing yet)", isOn: isListening)
+        Toggle("Listening", isOn: isListening)
         Toggle("Allow Control", isOn: allowControl)
+        Divider()
+        Button("Pair New Device…") {
+            NSApplication.shared.activate()
+            openWindow(id: PairingWindow.windowID)
+        }
+        Menu("Paired Devices") {
+            if model.pairedDevices.isEmpty {
+                Text("None yet")
+            }
+            ForEach(model.pairedDevices) { device in
+                Menu(device.name) {
+                    Text(device.model)
+                    Text("Paired \(device.pairedAt.formatted(date: .abbreviated, time: .shortened))")
+                    Text("Last connected \(device.lastConnectedAt?.formatted(.relative(presentation: .named)) ?? "never")")
+                    Text(device.fingerprint.shortDescription)
+                    Divider()
+                    Button("Revoke…") { confirmRevoke(device) }
+                }
+            }
+        }
+        Button("Disconnect All") { Task { await controller.disconnectAll() } }
+            .disabled(!canDisconnectAll)
         Divider()
         Section("Permissions") {
             if model.screenRecordingGranted {
@@ -116,16 +166,12 @@ struct AgentMenu: View {
             }
         }
         Divider()
-        if case .on(let addresses, let port) = model.listening {
-            ForEach(addresses, id: \.self) { address in
-                Button("Copy \(address):\(port)") {
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(address, forType: .string)
-                }
-            }
+        Toggle("Require Tailscale Identity Check", isOn: requireIdentityCheck)
+        Button("Show Connection Log") {
+            NSWorkspace.shared.activateFileViewerSelecting([AgentController.connectionLogURL])
         }
         if let fingerprint = model.fingerprint {
-            Text("Certificate \(fingerprint.prefix(16))…")
+            Text("This Mac: \(fingerprint)")
         }
         Text("Protocol v\(protocolVersion)")
         #if DEBUG
@@ -140,5 +186,20 @@ struct AgentMenu: View {
             NSApplication.shared.terminate(nil)
         }
         .keyboardShortcut("q")
+    }
+}
+
+private extension AgentMenu {
+    func confirmRevoke(_ device: PairedDevice) {
+        NSApplication.shared.activate()
+        let alert = NSAlert()
+        alert.messageText = "Revoke \(device.name)?"
+        alert.informativeText = "It will be disconnected now and can't connect again until you pair it again."
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: "Revoke")
+        alert.addButton(withTitle: "Cancel")
+        alert.buttons.first?.hasDestructiveAction = true
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        Task { await controller.revoke(device.fingerprint) }
     }
 }

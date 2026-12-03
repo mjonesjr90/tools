@@ -3,7 +3,7 @@ import CoreGraphics
 import Foundation
 import RDInput
 import RDProtocol
-@_spi(Insecure) import RDSecurity
+import RDSecurity
 import RDSession
 import RDTransport
 import Synchronization
@@ -39,10 +39,10 @@ enum InputSelfTest {
         }
 
         let listener: any TransportListener
+        let pair: LoopbackPair
         do {
-            let p12 = try await DevIdentityStore().loadOrCreate()
-            let identity = try TLSIdentity.importPKCS12(p12, passphrase: DevIdentityStore.passphrase)
-            listener = try await QUICTransport(tls: .insecure(identity: identity)).listen(on: .loopback(port: port))
+            pair = try LoopbackPair()
+            listener = try await QUICTransport(tls: pair.agentTLS).listen(on: .loopback(port: port))
         } catch {
             log.write("INPUT RESULT fail listen: \(error)")
             return
@@ -64,7 +64,7 @@ enum InputSelfTest {
         let hello = Hello(deviceName: "Input Self Test", deviceModel: "Mac", appVersion: "debug",
                           capabilities: Capabilities(maxVideoWidth: 1920, maxVideoHeight: 1200,
                                                      features: [Capabilities.inputFeature]))
-        let client = ClientSession(transport: QUICTransport(tls: .insecure()),
+        let client = ClientSession(transport: QUICTransport(tls: pair.clientTLS),
                                    endpoint: Endpoint(host: "127.0.0.1", port: port),
                                    configuration: .init(hello: hello))
         let ack = Mutex<UInt32>(0)

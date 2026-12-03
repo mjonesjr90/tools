@@ -4,28 +4,112 @@ import AppKit
 import Foundation
 import OSLog
 import RDProtocol
-@_spi(Insecure) import RDSecurity
+import RDSecurity
 import RDSession
 import RDTransport
 
-/// Owns the QUIC listener and the single viewer session (M1-DESIGN §5.2).
+/// Owns the identity, the paired-device list, the Tailscale-only listener and the single viewer session
+/// (M1-DESIGN §5.2, M3-DESIGN §7.1).
 actor AgentController {
     private let log = Logger(subsystem: "com.malcomjones.remotedesktop.agent", category: "session")
     private let model: AgentModel
+    /// The parts that need the Keychain; made on first use so a Keychain error shows in the menu.
+    private var core: Core?
+    private let tailscale = TailscaleCLI()
+    private let connectionLog = ConnectionLog(fileURL: AgentController.connectionLogURL)
+
     private var supervisor: ListenerSupervisor?
-    private var acceptTask: Task<Void, Never>?
-    private var supervisorStateTask: Task<Void, Never>?
-    private var session: AgentSession?
+    private var listenerTasks: [Task<Void, Never>] = []
     private var statusTask: Task<Void, Never>?
+
+    private var session: AgentSession?
+    private var sessionDevice: PairedDevice?
+    private var sessionStarted: Date?
     /// One for the app's lifetime (M2-DESIGN §3.2). Starts disabled; `refreshInputStatus` keeps its status current.
     private let inputSink = CGEventSink()
+
+    private struct Core {
+        let identity: DeviceIdentity
+        let authority: PairingAuthority
+        let admission: AgentAdmission
+    }
+
+    static let connectionLogURL = URL.applicationSupportDirectory
+        .appending(path: "RemoteDesktopAgent/connections.log")
+    private static let pairedService = "com.malcomjones.remotedesktop.agent.paired"
+    private static let listeningKey = "rd.listening"
+    private static let requireIdentityKey = "rd.requireTailscaleIdentity"
 
     init(model: AgentModel) {
         self.model = model
     }
 
+    // MARK: - Setup
+
+    private func loadCore() async throws -> Core {
+        if let core { return core }
+        Self.removeM1DevIdentity()
+        let dataProtection = KeychainIdentityStore.isDataProtectionKeychainAvailable
+        let identity = try AgentIdentity.load()
+        let store = KeychainPairedDeviceStore(service: Self.pairedService, dataProtectionKeychain: dataProtection)
+        let authority = try PairingAuthority(store: store)
+        let admission = AgentAdmission(authority: authority, whois: tailscale, policy: Self.admissionPolicy())
+        let core = Core(identity: identity, authority: authority, admission: admission)
+        self.core = core
+
+        let fingerprint = identity.fingerprint.shortDescription
+        let software = identity.protection == .software
+        await update {
+            $0.fingerprint = fingerprint
+            $0.keyInSoftware = software
+        }
+        // Single-consumer streams: one reader each for the app's lifetime.
+        Task { [weak self] in
+            for await devices in authority.changes {
+                await self?.update { $0.pairedDevices = devices }
+            }
+        }
+        Task { [weak self] in
+            for await offer in authority.offers where offer == nil {
+                await self?.pairingOfferClosed()
+            }
+        }
+        return core
+    }
+
+    private static func admissionPolicy() -> AdmissionPolicy {
+        let strict = UserDefaults.standard.bool(forKey: requireIdentityKey)
+        #if DEBUG
+        let allowLocal = UserDefaults.standard.bool(forKey: "rd.allowLocalPeers")
+        #else
+        let allowLocal = false
+        #endif
+        return AdmissionPolicy(allowLocalPeers: allowLocal, whois: strict ? .required : .enforceWhenAvailable)
+    }
+
+    /// M1/M2 kept a throwaway identity in a `.p12`; M3 doesn't use it.
+    private static func removeM1DevIdentity() {
+        let url = URL.applicationSupportDirectory.appending(path: "RemoteDesktopAgent/dev-identity.p12")
+        try? FileManager.default.removeItem(at: url)
+    }
+
+    /// At launch (owner decision M3 Q4): the remembered Listening switch, else on once a device is paired.
+    func restoreListening() async {
+        do {
+            let core = try await loadCore()
+            let remembered = UserDefaults.standard.object(forKey: Self.listeningKey) as? Bool
+            let devices = await core.authority.devices
+            if remembered ?? !devices.isEmpty { await start() }
+        } catch {
+            await update { $0.listening = .failed(Self.describe(error)) }
+        }
+    }
+
+    // MARK: - Listening
+
     func setListening(_ on: Bool) async {
-        if on { await start() } else { await stop() }
+        UserDefaults.standard.set(on, forKey: Self.listeningKey)
+        if on { await start() } else { await stop(reason: "listening turned off") }
     }
 
     private func start() async {
@@ -35,58 +119,69 @@ actor AgentController {
         await MainActor.run {
             if !ScreenRecordingPermission.isGranted { ScreenRecordingPermission.request() }
         }
+        let core: Core
         do {
-            let p12 = try await DevIdentityStore().loadOrCreate()
-            let identity = try TLSIdentity.importPKCS12(p12, passphrase: DevIdentityStore.passphrase)
-            let transport = QUICTransport(tls: .insecure(identity: identity))
-            // Tailscale addresses only (M3-DESIGN §5): the supervisor binds each one and follows Tailscale
-            // going down, coming back and changing address.
-            let supervisor = ListenerSupervisor(transport: transport,
-                                                addresses: { LocalInterfaces.tailscale().map(\.address) })
-            self.supervisor = supervisor
-            let fingerprint = identity.certificateFingerprint.hex
-            await update { $0.fingerprint = fingerprint }
-            supervisorStateTask = Task {
-                for await state in supervisor.states {
-                    await self.apply(state)
-                }
-            }
-            acceptTask = Task {
-                for await connection in supervisor.connections {
-                    // Each session runs on its own so a second viewer gets a `busy` refusal instead of waiting.
-                    Task { await self.serve(connection) }
-                }
-            }
-            await supervisor.start()
-            statusTask = Task {
-                while !Task.isCancelled {
-                    await self.refreshInputStatus()
-                    try? await Task.sleep(for: .seconds(1))
-                }
-            }
+            core = try await loadCore()
         } catch {
-            await update { $0.listening = .failed(String(describing: error)) }
+            await update { $0.listening = .failed(Self.describe(error)) }
+            return
+        }
+        let transport = QUICTransport(tls: .agent(identity: core.identity.tls, authority: core.authority))
+        // Tailscale addresses only (M3-DESIGN §5): the supervisor binds each one and follows Tailscale
+        // going down, coming back and changing address.
+        let supervisor = ListenerSupervisor(transport: transport,
+                                            addresses: { LocalInterfaces.tailscale().map(\.address) })
+        self.supervisor = supervisor
+        let connectionLog = self.connectionLog
+        listenerTasks = [
+            Task { [weak self] in
+                for await state in supervisor.states {
+                    await self?.apply(state)
+                }
+            },
+            Task { [weak self] in
+                for await connection in supervisor.connections {
+                    // Each connection runs on its own so a second viewer gets a `busy` refusal instead of waiting.
+                    Task { await self?.admit(connection, core: core) }
+                }
+            },
+            Task {
+                for await address in supervisor.refusedHandshakes {
+                    await connectionLog.noteRefusedHandshake(address: address)
+                }
+            },
+        ]
+        await supervisor.start()
+        statusTask = Task { [weak self] in
+            while !Task.isCancelled {
+                await self?.refreshInputStatus()
+                try? await Task.sleep(for: .seconds(1))
+            }
         }
     }
 
-    private func stop() async {
-        acceptTask?.cancel()
-        acceptTask = nil
+    private func stop(reason: String) async {
         statusTask?.cancel()
         statusTask = nil
         await supervisor?.stop()
         supervisor = nil
-        supervisorStateTask?.cancel()
-        supervisorStateTask = nil
-        await session?.stop(reason: "listening turned off")
-        session = nil
+        listenerTasks.forEach { $0.cancel() }
+        listenerTasks = []
+        await core?.authority.cancelPairing()
+        await session?.stop(reason: reason)
         await update {
             $0.listening = .off
-            $0.viewer = nil
+            $0.pairing = nil
         }
     }
 
     private func apply(_ state: ListenerSupervisor.State) async {
+        switch state {
+        case .listening(let addresses, let port): await connectionLog.record(.listening(addresses: addresses, port: port))
+        case .waitingForTailscale: await connectionLog.record(.notListening(reason: "no Tailscale address"))
+        case .failed(let message): await connectionLog.record(.notListening(reason: message))
+        case .stopped: break
+        }
         await update {
             switch state {
             case .stopped: $0.listening = .off
@@ -97,43 +192,100 @@ actor AgentController {
         }
     }
 
-    private func serve(_ connection: any TransportConnection) async {
+    // MARK: - Admission
+
+    private func admit(_ connection: any TransportConnection, core: Core) async {
+        let admission = await core.admission.admit(connection)
+        let whoisDown = await core.admission.identityCheckUnavailable
+        await update { if $0.identityCheckUnavailable != whoisDown { $0.identityCheckUnavailable = whoisDown } }
+        switch admission {
+        case .session(let device, let node):
+            await serve(connection, device: device, node: node, authority: core.authority)
+        case .pairing(let node):
+            let agent = await agentInfo()
+            switch await core.admission.pair(connection, agent: agent, node: node) {
+            case .success(let device):
+                await connectionLog.record(.paired(device: device.name, fingerprint: device.fingerprint.shortDescription,
+                                                   node: node?.nodeName))
+                await update { $0.pairing = .paired(deviceName: device.name) }
+            case .failure(let failure):
+                await connectionLog.record(.pairingFailed(reason: failure, address: connection.remoteAddress))
+            }
+        case .refused(let reason):
+            await connectionLog.record(.refused(reason: reason, address: connection.remoteAddress,
+                                                fingerprint: connection.peerFingerprint?.shortDescription))
+            await connection.close(.unauthorized)
+        }
+    }
+
+    private func agentInfo() async -> AgentInfo {
+        let defaults = UserDefaults.standard
+        let id = defaults.string(forKey: "rd.agentID") ?? {
+            let id = UUID().uuidString
+            defaults.set(id, forKey: "rd.agentID")
+            return id
+        }()
+        let addresses = supervisor.map { _ in LocalInterfaces.tailscale().map(\.address) } ?? []
+        let hostName = await tailscale.status()?.dnsName
+        return AgentInfo(id: id, name: Self.macName, addresses: addresses, hostName: hostName)
+    }
+
+    private static var macName: String { Host.current().localizedName ?? "Mac" }
+
+    // MARK: - Sessions
+
+    private func serve(_ connection: any TransportConnection, device: PairedDevice, node: TailscalePeer?,
+                       authority: PairingAuthority) async {
         let busy = session != nil
         let session = AgentSession(
             connection: connection,
             configuration: .init(
-                agentName: Host.current().localizedName ?? "Mac",
+                agentName: Self.macName,
                 capabilities: Capabilities(maxVideoWidth: 3840, maxVideoHeight: 2160)),
             source: busy ? nil : ScreenVideoSource(),
             inputSink: busy ? nil : inputSink,
             isBusy: { busy })
-        if !busy { self.session = session }
+        if !busy {
+            self.session = session
+            sessionDevice = device
+            sessionStarted = .now
+            await authority.noteConnected(device.fingerprint)
+            await connectionLog.record(.sessionStarted(device: device.name, address: connection.remoteAddress,
+                                                       node: node?.nodeName))
+        }
 
         let events = Task {
             for await event in session.events {
-                await self.handle(event, busy: busy)
+                await self.handle(event, device: device, busy: busy)
             }
         }
-        _ = await session.run()
+        let reason = await session.run()
         await events.value
         if !busy, self.session === session {
+            let seconds = Int(Date.now.timeIntervalSince(sessionStarted ?? .now))
+            await connectionLog.record(.sessionEnded(device: device.name, reason: String(describing: reason),
+                                                     seconds: seconds))
             self.session = nil
+            sessionDevice = nil
+            sessionStarted = nil
             await update {
                 $0.viewer = nil
+                $0.connectedSince = nil
                 $0.stats = nil
             }
         }
     }
 
-    private func handle(_ event: AgentSession.Event, busy: Bool) async {
-        log.notice("event busy=\(busy, privacy: .public): \(String(describing: event), privacy: .public)")
+    private func handle(_ event: AgentSession.Event, device: PairedDevice, busy: Bool) async {
         #if DEBUG
         if LoopbackSelfTest.isRequested { SelfTestLog().write("agent \(event)") }
         #endif
         switch event {
-        case .established(let hello, let version) where !busy:
+        case .established(_, let version) where !busy:
+            // The paired name, not the one the client sends in Hello.
             await update {
-                $0.viewer = "\(hello.deviceName) (\(hello.deviceModel))"
+                $0.viewer = device.name
+                $0.connectedSince = .now
                 $0.lastEvent = "Viewer connected, protocol v\(version)"
             }
         case .videoStarted(let config) where !busy:
@@ -141,26 +293,102 @@ actor AgentController {
         case .videoFailed(let message) where !busy:
             await update { $0.lastEvent = "Video failed: \(message)" }
         case .ended(let reason) where !busy:
-            let applied = session?.inputEventsApplied ?? 0
-            await update { $0.lastEvent = "Session ended: \(reason) · \(applied) input events" }
+            await update { $0.lastEvent = "Session ended: \(reason)" }
         case .stats(let stats) where !busy:
             await update {
                 $0.stats = String(format: "%.0f ms latency · %.0f ms RTT · %llu frames", stats.latencyMs, stats.rttMs, stats.framesDisplayed)
             }
-        case .ended(let reason):
-            await update { $0.lastEvent = busy ? "Refused a second viewer" : "Session ended: \(reason)" }
+        case .ended:
+            await update { $0.lastEvent = busy ? "Refused a second viewer" : "Session ended" }
         default:
             break
         }
     }
 
-    /// Opens (or replaces) a pairing offer. Wired to `PairingAuthority` in M3 step 14.
+    // MARK: - Pairing, revoke, Disconnect All
+
+    /// Opens (or replaces) a pairing offer: the QR code in the pairing window.
     func beginPairing() async {
-        await MainActor.run { model.pairing = .unavailable("Pairing is not wired up yet (M3 step 14).") }
+        do {
+            let core = try await loadCore()
+            if supervisor == nil {
+                UserDefaults.standard.set(true, forKey: Self.listeningKey)
+                await start()
+            }
+            let state = await supervisor?.state
+            guard case .listening(let addresses, let port) = state,
+                  let address = addresses.first(where: { !$0.contains(":") }) ?? addresses.first else {
+                await update {
+                    $0.pairing = .unavailable(state == .waitingForTailscale
+                        ? "This Mac has no Tailscale address. Turn on Tailscale, then try again."
+                        : "The agent isn't listening. Turn on Listening, then try again.")
+                }
+                return
+            }
+            let offer = await core.authority.beginPairing()
+            let payload = PairingPayload(address: address, hostName: await tailscale.status()?.dnsName, port: port,
+                                         token: offer.token, fingerprint: core.identity.fingerprint,
+                                         agentName: Self.macName)
+            await connectionLog.record(.pairingOpened)
+            let fingerprint = core.identity.fingerprint.shortDescription
+            await update { $0.pairing = .offering(text: payload.text, expires: offer.expires, fingerprint: fingerprint) }
+        } catch {
+            await update { $0.pairing = .unavailable(Self.describe(error)) }
+        }
     }
 
     func cancelPairing() async {
-        await MainActor.run { model.pairing = nil }
+        guard let core, await core.authority.pairingOffer != nil else {
+            await update { $0.pairing = nil }
+            return
+        }
+        await core.authority.cancelPairing()
+        await connectionLog.record(.pairingClosed(reason: "window closed"))
+        await update { $0.pairing = nil }
+    }
+
+    /// The authority closed the offer: success, cancel, or too many wrong codes. Success sets `.paired` from the
+    /// accept path, which may land a moment later, so wait briefly before calling the code unusable.
+    private func pairingOfferClosed() async {
+        try? await Task.sleep(for: .milliseconds(500))
+        await update {
+            if case .offering = $0.pairing {
+                $0.pairing = .unavailable("This code can no longer be used. Choose Try Again for a new one.")
+            }
+        }
+    }
+
+    func revoke(_ fingerprint: CertificateFingerprint) async {
+        guard let core else { return }
+        let name = await core.authority.devices.first { $0.fingerprint == fingerprint }?.name ?? "device"
+        do {
+            try await core.authority.revoke(fingerprint)
+            await connectionLog.record(.revoked(device: name))
+            if sessionDevice?.fingerprint == fingerprint {
+                await session?.stop(reason: Bye.revoked, code: .unauthorized)
+            }
+        } catch {
+            await update { $0.lastEvent = "Couldn't revoke \(name): \(Self.describe(error))" }
+        }
+    }
+
+    /// The panic button (owner decision M3 Q3): ends the session, closes pairing and turns Listening off.
+    func disconnectAll() async {
+        await connectionLog.record(.disconnectedAll)
+        UserDefaults.standard.set(false, forKey: Self.listeningKey)
+        await stop(reason: "disconnected by the Mac")
+    }
+
+    /// Owner decision M3 Q2: off = admit when `tailscale whois` can't run (warn); on = refuse.
+    func setRequireIdentityCheck(_ on: Bool) async {
+        UserDefaults.standard.set(on, forKey: Self.requireIdentityKey)
+        await core?.admission.setPolicy(Self.admissionPolicy())
+    }
+
+    private static func describe(_ error: any Error) -> String {
+        if let error = error as? IdentityStoreError { return "Keychain: \(error)" }
+        if let error = error as? PairedStoreError { return "Paired devices: \(error)" }
+        return String(describing: error)
     }
 
     /// Re-reads the permission, "Allow control", secure input and lock state (1 Hz while listening, and right
