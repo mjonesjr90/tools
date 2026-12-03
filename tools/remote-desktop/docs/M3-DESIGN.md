@@ -986,3 +986,24 @@ Recorded as the steps land. **[V]** here means run in `swift test` on this Mac (
   did not happen.
 - `TailscalePeer`, `TailscaleSelf`, `WhoisResult` and the `TailscaleWhois` protocol landed here (the authority's
   `redeem` takes a `TailscalePeer`); the JSON parser and the CLI are step 11.
+
+### Step 10 — pairing on the wire
+
+- `StreamKind.pairing = 0x06`, `PairingMessage` / `PairRequest` / `PairResult` / `PairingCodec` as designed
+  (`PairingCodec.maxPayloadSize = 1024`; a `PairResult.Failure` string this build does not know decodes as
+  `denied`). Protocol version stays 1.
+- `PairingResponder` gained `wrongTokenDelay:` (1 s) and `closeGrace:` (2 s) parameters. After answering it waits
+  up to `closeGrace` for the device to finish its half of the stream before closing, because over QUIC a close
+  can overtake the answer. One request per connection; other streams on the connection are never read.
+- `PairingFailure.noRequest` (addition): nothing usable arrived (no request within 5 s, a malformed or oversized
+  message, the device hung up). Nothing is sent back in that case. On the wire `storeFailed` is `denied`.
+- **What a client sees when no window is open [V, QUIC loopback]:** `connect` succeeds, the agent's TLS check then
+  fails and the connection closes without an answer. `PairingClient` reports that as `.refused(.notPairing)`,
+  which is also what a used or expired code looks like. A refusal by admission (whois, source address) looks
+  the same from the phone.
+- `PairingClient.pair` also compares `connection.peerFingerprint` with the code's fingerprint before it sends
+  the token (the transport has pinned it already; this holds for transports that cannot). It tries the code's
+  address, then its MagicDNS name. The returned host's `addresses` are: the address that worked, then the
+  agent's `addresses`, then the host name; its `id` is the agent's ID, or the fingerprint hex if the agent sent
+  none.
+- Pair, then a normal session on the same QUIC listener with the window closed: **[V]**.

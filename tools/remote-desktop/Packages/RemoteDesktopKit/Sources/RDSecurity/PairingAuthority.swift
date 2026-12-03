@@ -31,6 +31,9 @@ public enum PairingFailure: String, Error, Sendable, Equatable {
     case full
     /// The token was right but the device could not be saved.
     case storeFailed
+    /// `PairingResponder` only: the connection never produced a usable request (nothing in
+    /// time, a malformed or oversized message, or the device hung up).
+    case noRequest
 }
 
 /// The one source of truth for "who may connect" on the agent (docs/M3-DESIGN.md §3.3).

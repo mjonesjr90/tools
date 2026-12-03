@@ -14,4 +14,7 @@ public enum StreamKind: UInt8, Sendable, CaseIterable {
     case clipboard = 0x04
     /// Either side (M9).
     case file = 0x05
+    /// Bidirectional, opened by the client (M3). The only stream an unpaired device may use:
+    /// one `pairRequest`, answered by one `pairResult` (see `PairingMessage`).
+    case pairing = 0x06
 }
