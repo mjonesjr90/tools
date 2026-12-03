@@ -145,7 +145,7 @@ final class SessionModel {
             self.phase = .ended(Self.describe(reason))
             self.session = nil
             switch reason {
-            case .notPaired, .agentIdentityMismatch: self.onNeedsPairing(host.id)
+            case .notPaired, .agentIdentityMismatch, .peerSaidBye(Bye.revoked): self.onNeedsPairing(host.id)
             default: break
             }
         }
@@ -262,6 +262,7 @@ final class SessionModel {
     private static func describe(_ reason: SessionEndReason) -> String {
         switch reason {
         case .stopped: "Disconnected"
+        case .peerSaidBye(Bye.revoked): "This Mac revoked this device. Pair again to connect."
         case .peerSaidBye(let message): message.isEmpty ? "The Mac ended the session" : "The Mac ended the session: \(message)"
         case .rejected(let reject) where reject.code == .busy: "The Mac already has a viewer"
         case .rejected(let reject): "Refused (\(reject.code.rawValue)) \(reject.message)"

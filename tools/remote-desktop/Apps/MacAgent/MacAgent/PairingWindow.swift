@@ -46,9 +46,16 @@ struct PairingWindow: View {
         .task { await controller.beginPairing() }
         .onDisappear {
             clearCopiedCode()
-            Task { await controller.cancelPairing() }
+            // Only this window's own offer: a reopened window may already have a new one.
+            if case .offering(_, let expires, _) = model.pairing {
+                Task { await controller.cancelPairing(expires: expires) }
+            }
         }
-        .onChange(of: model.pairing) { _, _ in clearCopiedCode() }
+        .onChange(of: model.pairing) { old, new in
+            clearCopiedCode()
+            // Disconnect All or Listening off closed the offer.
+            if old != nil, new == nil { dismissWindow(id: Self.windowID) }
+        }
     }
 
     @ViewBuilder

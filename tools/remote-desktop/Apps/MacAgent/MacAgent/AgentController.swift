@@ -19,6 +19,10 @@ actor AgentController {
     private let connectionLog = ConnectionLog(fileURL: AgentController.connectionLogURL)
 
     private var supervisor: ListenerSupervisor?
+    /// Bumped (before any await) by every start and stop. Work begun under an older generation must not start a
+    /// session: Listening off and Disconnect All have to win over connections still being admitted.
+    private var generation = 0
+    private var isStarting = false
     private var listenerTasks: [Task<Void, Never>] = []
     private var statusTask: Task<Void, Never>?
 
@@ -113,7 +117,11 @@ actor AgentController {
     }
 
     private func start() async {
-        guard supervisor == nil else { return }
+        guard supervisor == nil, !isStarting else { return }
+        isStarting = true
+        defer { isStarting = false }
+        generation += 1
+        let generation = self.generation
         await update { $0.listening = .starting }
         // Ask up front so the agent appears in System Settings › Screen Recording.
         await MainActor.run {
@@ -126,6 +134,7 @@ actor AgentController {
             await update { $0.listening = .failed(Self.describe(error)) }
             return
         }
+        guard generation == self.generation else { return }   // stopped while starting
         let transport = QUICTransport(tls: .agent(identity: core.identity.tls, authority: core.authority))
         // Tailscale addresses only (M3-DESIGN §5): the supervisor binds each one and follows Tailscale
         // going down, coming back and changing address.
@@ -142,7 +151,7 @@ actor AgentController {
             Task { [weak self] in
                 for await connection in supervisor.connections {
                     // Each connection runs on its own so a second viewer gets a `busy` refusal instead of waiting.
-                    Task { await self?.admit(connection, core: core) }
+                    Task { await self?.admit(connection, core: core, generation: generation) }
                 }
             },
             Task {
@@ -161,12 +170,14 @@ actor AgentController {
     }
 
     private func stop(reason: String) async {
+        generation += 1
+        let supervisor = self.supervisor
+        self.supervisor = nil
         statusTask?.cancel()
         statusTask = nil
-        await supervisor?.stop()
-        supervisor = nil
         listenerTasks.forEach { $0.cancel() }
         listenerTasks = []
+        await supervisor?.stop()
         await core?.authority.cancelPairing()
         await session?.stop(reason: reason)
         await update {
@@ -194,13 +205,13 @@ actor AgentController {
 
     // MARK: - Admission
 
-    private func admit(_ connection: any TransportConnection, core: Core) async {
+    private func admit(_ connection: any TransportConnection, core: Core, generation: Int) async {
         let admission = await core.admission.admit(connection)
         let whoisDown = await core.admission.identityCheckUnavailable
         await update { if $0.identityCheckUnavailable != whoisDown { $0.identityCheckUnavailable = whoisDown } }
         switch admission {
         case .session(let device, let node):
-            await serve(connection, device: device, node: node, authority: core.authority)
+            await serve(connection, device: device, node: node, authority: core.authority, generation: generation)
         case .pairing(let node):
             let agent = await agentInfo()
             switch await core.admission.pair(connection, agent: agent, node: node) {
@@ -235,7 +246,12 @@ actor AgentController {
     // MARK: - Sessions
 
     private func serve(_ connection: any TransportConnection, device: PairedDevice, node: TailscalePeer?,
-                       authority: PairingAuthority) async {
+                       authority: PairingAuthority, generation: Int) async {
+        // Listening went off (or Disconnect All) while this connection was being admitted.
+        guard generation == self.generation, supervisor != nil else {
+            await connection.close(.unauthorized)
+            return
+        }
         let busy = session != nil
         let session = AgentSession(
             connection: connection,
@@ -249,6 +265,10 @@ actor AgentController {
             self.session = session
             sessionDevice = device
             sessionStarted = .now
+            // Revoked between admission and here: `revoke` saw no session for it, so stop it now.
+            if case .paired = await authority.classify(device.fingerprint) {} else {
+                await session.stop(reason: Bye.revoked, code: .unauthorized)
+            }
             await authority.noteConnected(device.fingerprint)
             await connectionLog.record(.sessionStarted(device: device.name, address: connection.remoteAddress,
                                                        node: node?.nodeName))
@@ -314,6 +334,8 @@ actor AgentController {
             if supervisor == nil {
                 UserDefaults.standard.set(true, forKey: Self.listeningKey)
                 await start()
+                // `ListenerSupervisor.start()` returns before it binds.
+                await supervisor?.refresh()
             }
             let state = await supervisor?.state
             guard case .listening(let addresses, let port) = state,
@@ -337,11 +359,14 @@ actor AgentController {
         }
     }
 
-    func cancelPairing() async {
-        guard let core, await core.authority.pairingOffer != nil else {
+    /// Closes the offer that expires at `expires` (the window's own), or any offer when nil. A window that
+    /// closes late must not cancel the offer a newer window just opened.
+    func cancelPairing(expires: Date? = nil) async {
+        guard let core, let offer = await core.authority.pairingOffer else {
             await update { $0.pairing = nil }
             return
         }
+        if let expires, offer.expires != expires { return }
         await core.authority.cancelPairing()
         await connectionLog.record(.pairingClosed(reason: "window closed"))
         await update { $0.pairing = nil }
@@ -351,6 +376,8 @@ actor AgentController {
     /// accept path, which may land a moment later, so wait briefly before calling the code unusable.
     private func pairingOfferClosed() async {
         try? await Task.sleep(for: .milliseconds(500))
+        // A newer offer opened meanwhile; this signal was about the old one.
+        if await core?.authority.pairingOffer != nil { return }
         await update {
             if case .offering = $0.pairing {
                 $0.pairing = .unavailable("This code can no longer be used. Choose Try Again for a new one.")
