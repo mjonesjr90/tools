@@ -40,9 +40,15 @@ public struct QUICTransport: Transport {
                         throw TransportError.connectFailed(String(describing: error))
                     case .cancelled:
                         throw TransportError.connectionClosed
-                    case .setup, .preparing, .waiting:
-                        // `waiting` can be transient (no route yet, VPN still coming up), so keep
-                        // waiting until the connect timeout decides.
+                    case .waiting(let error):
+                        // A TLS failure (for example the verifier refusing the peer) is final.
+                        if case .tls = error {
+                            throw TransportError.connectFailed(String(describing: error))
+                        }
+                        // Anything else can be transient (no route yet, VPN still coming up), so
+                        // keep waiting until the connect timeout decides.
+                        continue
+                    case .setup, .preparing:
                         continue
                     @unknown default:
                         continue

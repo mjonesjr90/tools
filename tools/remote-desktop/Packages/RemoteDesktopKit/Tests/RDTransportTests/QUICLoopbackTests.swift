@@ -166,9 +166,17 @@ final class RecordingVerifier: PeerVerifier {
         var options = QUICOptions()
         options.connectTimeout = .seconds(3)
         let port = loopback.listener.port
-        await #expect(throws: TransportError.self) {
+        var failure: TransportError?
+        do {
             _ = try await QUICTransport(tls: TLSConfiguration(verifier: rejecting), options: options)
                 .connect(to: Endpoint(host: "127.0.0.1", port: port))
+        } catch let error as TransportError {
+            failure = error
+        }
+        // Refused by the verifier, reported as a failure rather than left to time out.
+        guard case .connectFailed = failure else {
+            Issue.record("expected connectFailed, got \(String(describing: failure))")
+            return
         }
         #expect(rejecting.fingerprints == [loopback.identity.certificateFingerprint])
         await loopback.tearDown()
