@@ -31,6 +31,8 @@ actor AgentController {
     private var sessionStarted: Date?
     /// One for the app's lifetime (M2-DESIGN §3.2). Starts disabled; `refreshInputStatus` keeps its status current.
     private let inputSink = CGEventSink()
+    /// Keeps the display on while a viewer is connected.
+    private let displayWake = DisplayWake()
 
     private struct Core {
         let identity: DeviceIdentity
@@ -265,6 +267,7 @@ actor AgentController {
             self.session = session
             sessionDevice = device
             sessionStarted = .now
+            displayWake.hold()
             // Revoked between admission and here: `revoke` saw no session for it, so stop it now.
             if case .paired = await authority.classify(device.fingerprint) {} else {
                 await session.stop(reason: Bye.revoked, code: .unauthorized)
@@ -288,6 +291,7 @@ actor AgentController {
             self.session = nil
             sessionDevice = nil
             sessionStarted = nil
+            displayWake.release()
             await update {
                 $0.viewer = nil
                 $0.connectedSince = nil
