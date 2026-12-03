@@ -67,16 +67,15 @@ enum InputSelfTest {
         let client = ClientSession(transport: QUICTransport(tls: .insecure()),
                                    endpoint: Endpoint(host: "127.0.0.1", port: port),
                                    configuration: .init(hello: hello))
-        let ack = Mutex<UInt32>(0)
-        let reports = Mutex(0)
-        let enabled = Mutex(false)
+        // In a Sendable box: a task capturing local `Mutex`es is not Sendable for the Xcode 26 compiler.
+        let state = SelfTestState()
         let events = Task {
             for await event in client.events {
                 switch event {
                 case .cursor(let report):
-                    ack.withLock { $0 = max($0, report.ackSeq) }
-                    reports.withLock { $0 += 1 }
-                case .inputStatus(let status): enabled.withLock { $0 = status.enabled }
+                    state.ack.withLock { $0 = max($0, report.ackSeq) }
+                    state.reports.withLock { $0 += 1 }
+                case .inputStatus(let status): state.enabled.withLock { $0 = status.enabled }
                 default: break
                 }
             }
@@ -107,14 +106,14 @@ enum InputSelfTest {
             client.sendInput(event)
             guard await waitUntil(timeout: .seconds(1), { client.inputSeq > before }) else { return nil }
             let target = client.inputSeq
-            guard await waitUntil({ ack.withLock { $0 } >= target }) else { return nil }
+            guard await waitUntil({ state.ack.withLock { $0 } >= target }) else { return nil }
             let elapsed = ContinuousClock.now - start
             return Double(elapsed.components.attoseconds) / 1e15 + Double(elapsed.components.seconds) * 1000
         }
 
         var failures: [String] = []
         // The first cursor report means the input stream is open; events sent before that are dropped.
-        if await !waitUntil({ enabled.withLock { $0 } && reports.withLock { $0 } > 0 }) {
+        if await !waitUntil({ state.enabled.withLock { $0 } && state.reports.withLock { $0 } > 0 }) {
             failures.append("no enabled inputStatus or no cursor report")
         } else {
             // 1. A scripted trackpad timeline: move, tap, two-finger scroll.
@@ -148,7 +147,7 @@ enum InputSelfTest {
             let start = (mode == .real) ? CGEvent(source: nil)?.location : nil
             let target = await send(inputs)
             if target == 0 { failures.append("nothing sent") }
-            if await !waitUntil({ ack.withLock { $0 } >= target }) { failures.append("timeline not acked") }
+            if await !waitUntil({ state.ack.withLock { $0 } >= target }) { failures.append("timeline not acked") }
             log.write("INPUT timeline sent=\(inputs.count) seq=\(target)")
             if let recording {
                 for event in recording.events { log.write("INPUT recorded \(event)") }
@@ -201,3 +200,10 @@ enum InputSelfTest {
     }
 }
 #endif
+
+private final class SelfTestState: Sendable {
+    let ack = Mutex<UInt32>(0)
+    let reports = Mutex(0)
+    let enabled = Mutex(false)
+}
+
