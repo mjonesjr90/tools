@@ -644,3 +644,10 @@ Steps 1–8 are implemented. Where the code differs from the sections above, the
 | §5.1 | `ClientSession(transport:endpoint:configuration:)` and `AgentSession(connection:configuration:source:isBusy:)`. `run()` does not throw; it returns a `SessionEndReason`. `VideoSource` has `start`, `requestKeyframe` and `stop` only; the frame stream and `FrameGate` join it in step 14. |
 | §6.2 | The fixture identity is copied into the three test targets that need it. Root `.gitignore` has a narrow exception for `Tests/**/Fixtures/*.p12`. |
 
+
+## 12. Step 9 go/no-go result (2026-12-02): GO
+
+iPhone Duo → MacBook Pro over Tailscale (`100.94.237.0:7300`), real devices. Handshake and pings worked on
+Wi-Fi. Turning Wi-Fi off mid-session moved the phone to cellular and **the QUIC connection survived the switch**
+(connection migration through the Tailscale tunnel), so the TCP + UDP fallback is not needed. A fresh connect that
+starts on cellular was not tried separately. Proceed with video (steps 10–18).
