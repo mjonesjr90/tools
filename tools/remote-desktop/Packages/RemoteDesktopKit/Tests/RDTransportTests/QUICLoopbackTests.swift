@@ -81,7 +81,7 @@ final class RecordingVerifier: PeerVerifier {
     @Test func clientSeesTheAgentsCertificateFingerprint() async throws {
         let loopback = try await Self.makeLoopback()
         #expect(loopback.client.peerFingerprint == loopback.identity.certificateFingerprint)
-        // M1 has no client certificate.
+        // This client presents no certificate.
         #expect(loopback.server.peerFingerprint == nil)
         await loopback.tearDown()
     }
@@ -173,11 +173,8 @@ final class RecordingVerifier: PeerVerifier {
         } catch let error as TransportError {
             failure = error
         }
-        // Refused by the verifier, reported as a failure rather than left to time out.
-        guard case .connectFailed = failure else {
-            Issue.record("expected connectFailed, got \(String(describing: failure))")
-            return
-        }
+        // Refused by the verifier, reported as such rather than left to time out.
+        #expect(failure == .peerNotTrusted)
         #expect(rejecting.fingerprints == [loopback.identity.certificateFingerprint])
         await loopback.tearDown()
     }

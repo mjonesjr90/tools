@@ -866,3 +866,39 @@ Order that matters: 1 → 2 → 3 → **4** and 5 → **6** are the two go/no-go
 the only places a platform can say no. Steps 7–13 are independent of the gates' outcome (a "no" changes which
 key path or which binding is used, not the API). Steps 14–15 and 16–18 are the two app tracks and can run in
 parallel once 7–10 and 13 are in.
+
+## 13. Implementation notes and deviations
+
+Recorded as the steps land. **[V]** here means run in `swift test` on this Mac (macOS 27.2, Apple silicon).
+
+### Step 1 — certificates, identity, pinning
+
+- As designed. `TLSIdentity.make` compares the certificate's public key with the private key's itself and throws
+  `.keyDoesNotMatchCertificate`; it does not rely on `SecIdentityCreate` returning `nil` **[V]**.
+- `IdentityStoreError` (not spelled out in §2.4): `keychain(status:operation:)`, `keyGenerationFailed`,
+  `certificate`, `identity`, `inconsistent`. `DeviceIdentity.fingerprint` is a convenience for `tls.certificateFingerprint`.
+- `InsecureAcceptAnyPeer` / `TLSConfiguration.insecure` went `@_spi(Insecure)` in this step, so until steps 14, 16
+  and 19 the apps import them with `@_spi(Insecure) import RDSecurity`.
+- Q6: the package's `Package.resolved` is committed. The workspace's
+  (`RemoteDesktop.xcworkspace/xcshareddata/swiftpm/Package.resolved`) is un-ignored and is committed once Xcode
+  has written it.
+
+### Step 2 — transport
+
+- **The listener hands out only finished handshakes [V].** A server-side `NetworkConnection` does not move until
+  something uses it, so the listener wraps it at once (which starts it) and waits for `.ready` before yielding;
+  `QUICOptions.acceptTimeout` (10 s) bounds the wait. A refused or certificate-less client is never yielded and
+  its address arrives on `TransportListener.refusedHandshakes` **[V]**.
+- **`peerNotTrusted` [V]:** thrown by `connect` when our own verifier said no (was `connectFailed`).
+- **`rejectedByPeer` cannot be detected (deviation from §4.2, as its [A] allowed).** The errors read on loopback:
+  the agent's side fails with `NWError.tls(-9808)` (unknown certificate) or `POSIX 53 ECONNABORTED` (no
+  certificate); the **client** reaches `.ready` and then fails with `POSIX 57 ENOTCONN`, exactly what it sees
+  for any close by the peer, `close(.busy)` included. So `QUICTransport` never throws `rejectedByPeer` (the case
+  stays for transports that can tell), and `ClientSession` uses the timing rule of §4.4 (step 13).
+- `remoteAddress` **[V]** on both sides of a loopback connection (`127.0.0.1`); IPv4-mapped IPv6 is reported as
+  IPv4, and an interface scope is dropped.
+- `InMemoryTransport.Options` gained `clientFingerprint`, `agentFingerprint`, `clientAddress`, `agentAddress`, and
+  `InMemoryTransport.with(_:)` returns a transport that reaches the same listeners with other options (so two
+  different "devices" can connect to one listener in a test).
+- Secure Enclave keys (non-permanent) as server and client identity over QUIC: in `swift test`, skipped where
+  there is no Secure Enclave **[V]**.

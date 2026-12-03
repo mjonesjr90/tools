@@ -55,6 +55,16 @@ public enum TransportError: Error, Equatable {
     case streamClosed
     case timedOut
     case connectFailed(String)
+    /// `connect` failed because **our** verifier refused the certificate the peer presented:
+    /// whoever answered is not the peer we pinned.
+    case peerNotTrusted
+    /// The peer refused **our** certificate during the TLS handshake.
+    ///
+    /// `QUICTransport` never reports this: in TLS 1.3 the client's handshake finishes before the
+    /// agent has judged its certificate, and the close that follows reaches Network.framework as
+    /// the same `ENOTCONN` as any other close by the peer (verified on macOS 27.2). `ClientSession`
+    /// recognises a refusal by its timing instead. The case exists for transports that can tell.
+    case rejectedByPeer
     case listenFailed(String)
     /// The listener needs a `TLSIdentity`.
     case missingIdentity
@@ -75,7 +85,13 @@ public protocol TransportListener: Sendable {
     /// The port actually bound (useful after asking for port 0).
     var port: UInt16 { get }
     /// Incoming connections. **Single consumer.** Finishes after `stop()`.
+    ///
+    /// Only connections whose handshake has finished are handed out. With
+    /// `TLSConfiguration.requireClientCertificate`, that means the verifier has accepted the peer.
     var connections: AsyncThrowingStream<any TransportConnection, any Error> { get }
+    /// One element for every connection that failed its handshake and was never handed out: the
+    /// peer's address, if known. For rate-limited logging. **Single consumer.** Finishes after `stop()`.
+    var refusedHandshakes: AsyncStream<String?> { get }
     /// Stops accepting. Connections already handed out stay open until they are closed.
     func stop() async
 }
@@ -93,8 +109,11 @@ public protocol TransportConnection: Sendable {
     /// The largest datagram that fits in one packet inside Tailscale's 1280-byte MTU.
     var maxDatagramPayload: Int { get }
 
-    /// The fingerprint of the certificate the peer presented, if any. Logged in M1, enforced in M3.
+    /// The fingerprint of the certificate the peer presented, if any.
     var peerFingerprint: CertificateFingerprint? { get }
+    /// The peer's IP address as a literal without port or scope (`100.101.102.103`, `fd7a:115c:a1e0::1`),
+    /// or `nil` if the transport does not know it.
+    var remoteAddress: String? { get }
 
     /// Closes the connection and everything on it. Safe to call more than once.
     func close(_ code: CloseCode) async

@@ -1,5 +1,6 @@
 import Foundation
 import RDProtocol
+import RDSecurity
 import Synchronization
 import Testing
 @testable import RDTransport
@@ -185,5 +186,30 @@ import Testing
         }
         // The port is free again.
         _ = try await transport.listen(on: .loopback(port: listener.port))
+    }
+
+    @Test func peerIdentityAndAddressComeFromTheOptions() async throws {
+        let clientFingerprint = CertificateFingerprint(sha256OfDER: Data("client".utf8))
+        let agentFingerprint = CertificateFingerprint(sha256OfDER: Data("agent".utf8))
+        let transport = InMemoryTransport(options: .init(agentFingerprint: agentFingerprint, agentAddress: "100.64.0.1"))
+        let listener = try await transport.listen(on: .loopback(port: 0))
+        var iterator = listener.connections.makeAsyncIterator()
+
+        // The transport's own options: no client certificate.
+        let anonymous = try await transport.connect(to: Endpoint(host: "ignored", port: listener.port))
+        let first = try #require(try await iterator.next())
+        #expect(anonymous.peerFingerprint == agentFingerprint)
+        #expect(anonymous.remoteAddress == "100.64.0.1")
+        #expect(first.peerFingerprint == nil)
+        #expect(first.remoteAddress == nil)
+
+        // A second client of the same listener, with its own certificate and address.
+        let peer = transport.with(
+            .init(clientFingerprint: clientFingerprint, agentFingerprint: agentFingerprint, clientAddress: "100.64.0.2"))
+        _ = try await peer.connect(to: Endpoint(host: "ignored", port: listener.port))
+        let second = try #require(try await iterator.next())
+        #expect(second.peerFingerprint == clientFingerprint)
+        #expect(second.remoteAddress == "100.64.0.2")
+        await listener.stop()
     }
 }
