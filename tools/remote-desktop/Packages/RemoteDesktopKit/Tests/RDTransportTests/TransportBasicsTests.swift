@@ -1,0 +1,50 @@
+import Foundation
+import Testing
+@testable import RDTransport
+
+@Suite struct TransportBasicsTests {
+    @Test func endpointDefaultsToAgentPort() {
+        #expect(Endpoint(host: "macbook-pro.example.ts.net").port == 7300)
+    }
+
+    @Test func bindingPort() {
+        #expect(ListenerBinding.any(port: 1).port == 1)
+        #expect(ListenerBinding.loopback(port: 2).port == 2)
+        #expect(ListenerBinding.address("100.64.0.1", port: 3).port == 3)
+    }
+
+    @Test func datagramLimitFitsTailscaleMTU() {
+        // IPv6 (40) + UDP (8) + QUIC short header with a 20-byte connection ID and 4-byte packet
+        // number (25) + AEAD tag (16) + DATAGRAM frame type and length (3).
+        #expect(defaultMaxDatagramPayload + 40 + 8 + 25 + 16 + 3 <= 1280)
+    }
+
+    @Test func timeoutReturnsTheValue() async throws {
+        #expect(try await withTimeout(.seconds(5)) { 42 } == 42)
+    }
+
+    @Test func timeoutFiresEvenIfTheOperationIgnoresCancellation() async {
+        let clock = ContinuousClock()
+        let start = clock.now
+        await #expect(throws: TransportError.timedOut) {
+            try await withTimeout(.milliseconds(50)) {
+                // Deliberately not cancellable.
+                await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                    DispatchQueue.global().asyncAfter(deadline: .now() + 2) { continuation.resume() }
+                }
+            }
+        }
+        #expect(clock.now - start < .seconds(1))
+    }
+
+    @Test func timeoutPropagatesErrorsAndCancellation() async {
+        await #expect(throws: TransportError.streamClosed) {
+            try await withTimeout(.seconds(5)) { throw TransportError.streamClosed }
+        }
+        let task = Task {
+            try await withTimeout(.seconds(30)) { try await Task.sleep(for: .seconds(30)) }
+        }
+        task.cancel()
+        await #expect(throws: CancellationError.self) { try await task.value }
+    }
+}
