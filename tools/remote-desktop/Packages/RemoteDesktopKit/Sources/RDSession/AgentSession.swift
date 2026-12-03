@@ -208,7 +208,7 @@ public actor AgentSession {
 
     private func startVideo(_ request: StartVideo) async {
         guard let source else {
-            _ = handshake.videoFailed()
+            await perform(handshake.videoFailed(VideoFailed(code: .noSource, message: "this agent has no video source")))
             eventContinuation.yield(.videoFailed("this agent has no video source"))
             return
         }
@@ -226,7 +226,7 @@ public actor AgentSession {
                 await self.sendFrames(of: video, gate: gate)
             }
         } catch {
-            _ = handshake.videoFailed()
+            await perform(handshake.videoFailed(VideoFailed(code: .other, message: String(describing: error))))
             eventContinuation.yield(.videoFailed(String(describing: error)))
         }
     }

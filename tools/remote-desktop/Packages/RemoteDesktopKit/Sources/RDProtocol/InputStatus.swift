@@ -42,6 +42,9 @@ public struct InputStatus: Sendable, Equatable, Codable {
     }
 }
 
+/// The name the design gives the control message body.
+public typealias InputStatusMessage = InputStatus
+
 extension Capabilities {
     /// The feature flag both sides list when they speak the input stream.
     public static let inputFeature = "input"

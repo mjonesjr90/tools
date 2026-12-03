@@ -21,6 +21,9 @@ enum Samples {
         .ping(Ping(id: 3, sentAt: 1_000_000)),
         .pong(Pong(id: 3, sentAt: 1_000_000, receivedAt: .max)),
         .bye(Bye(reason: "user")),
+        .inputStatus(InputStatus(enabled: true)),
+        .inputStatus(InputStatus(enabled: false, reason: .accessibilityDenied, secureInput: true, locked: false, doubleClickMs: 500)),
+        .videoFailed(VideoFailed(code: .permissionDenied, message: "Screen Recording is off")),
     ]
 }
 
@@ -57,6 +60,22 @@ enum Samples {
         #expect(try ControlCodec.decodeJSON(reject) == .reject(Reject(code: .init(rawValue: "maintenance"))))
         let keyframe = Data(#"{"type":"requestKeyframe","body":{"streamID":1,"reason":"whim"}}"#.utf8)
         #expect(try ControlCodec.decodeJSON(keyframe) == .requestKeyframe(RequestKeyframe(reason: .init(rawValue: "whim"))))
+    }
+
+    @Test func inputStatusAndVideoFailedWireShape() throws {
+        let minimal = String(decoding: try ControlCodec.encodeJSON(.inputStatus(InputStatus(enabled: true))), as: UTF8.self)
+        #expect(minimal == #"{"body":{"enabled":true},"type":"inputStatus"}"#)
+        let full = InputStatus(enabled: false, reason: .disabled, secureInput: false, locked: true, doubleClickMs: 350)
+        let json = String(decoding: try ControlCodec.encodeJSON(.inputStatus(full)), as: UTF8.self)
+        #expect(json == #"{"body":{"doubleClickMs":350,"enabled":false,"locked":true,"reason":"disabled","secureInput":false},"type":"inputStatus"}"#)
+        let failed = String(decoding: try ControlCodec.encodeJSON(.videoFailed(VideoFailed(code: .noSource, message: "m"))), as: UTF8.self)
+        #expect(failed == #"{"body":{"code":"noSource","message":"m"},"type":"videoFailed"}"#)
+
+        // Reasons and codes from a newer agent still decode.
+        let future = Data(#"{"type":"inputStatus","body":{"enabled":false,"reason":"parentalControls","extra":1}}"#.utf8)
+        #expect(try ControlCodec.decodeJSON(future) == .inputStatus(InputStatus(enabled: false, reason: .init(rawValue: "parentalControls"))))
+        let code = Data(#"{"type":"videoFailed","body":{"code":"asleep","message":""}}"#.utf8)
+        #expect(try ControlCodec.decodeJSON(code) == .videoFailed(VideoFailed(code: .init(rawValue: "asleep"))))
     }
 
     @Test func malformedInputThrows() {

@@ -116,14 +116,25 @@ import Testing
         _ = try await within { await run.value }
     }
 
-    @Test func agentWithoutASourceStaysConnected() async throws {
+    @Test func agentWithoutASourceSaysSoAndStaysConnected() async throws {
         let transport = InMemoryTransport()
         let harness = try await Harness.start(listenOn: transport)
         let client = ClientSession(
             transport: transport, endpoint: harness.endpoint,
-            configuration: Samples.client(video: Samples.start, handshakeTimeout: .milliseconds(200)))
-        // No source means no videoConfig, so the client's wait for it times out.
-        #expect(try await within { await client.run() } == .timedOut)
+            configuration: Samples.client(video: Samples.start, handshakeTimeout: .milliseconds(300)))
+        let run = Task { await client.run() }
+        let failure = try await firstEvent(in: client.events) { event -> VideoFailed? in
+            if case .videoFailed(let failure) = event { failure } else { nil }
+        }
+        #expect(failure.code == .noSource)
+        // Well past the handshake timeout the session is still up, waiting for nothing.
+        try await Task.sleep(for: .milliseconds(500))
+        guard case .ready = await client.state else {
+            Issue.record("expected ready, got \(await client.state)")
+            return
+        }
+        await client.stop()
+        #expect(try await within { await run.value } == .stopped)
         _ = try await within { try await harness.agentResult.value }
     }
 

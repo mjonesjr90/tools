@@ -25,6 +25,12 @@ public enum ControlMessage: Sendable, Equatable {
     case pong(Pong)
     /// Either way. The sender is about to close.
     case bye(Bye)
+    /// Agent → client (M2). Whether input can be injected; sent after `helloAck` when both sides
+    /// list the `"input"` feature, and again whenever a field changes.
+    case inputStatus(InputStatus)
+    /// Agent → client (M2). Sent instead of `videoConfig` when the video source cannot start.
+    /// The session stays connected; the client may ask again.
+    case videoFailed(VideoFailed)
     /// A type this build doesn't know. Never sent.
     case unknown(type: String)
 }
@@ -163,6 +169,40 @@ public struct VideoConfig: Sendable, Equatable, Codable {
         self.fps = fps
         self.bitrate = bitrate
         self.displayID = displayID
+    }
+}
+
+public struct VideoFailed: Sendable, Equatable, Codable {
+    /// Why video could not start. Stored as a string so a code added later still decodes.
+    public struct Code: RawRepresentable, Sendable, Hashable, Codable {
+        public var rawValue: String
+        public init(rawValue: String) { self.rawValue = rawValue }
+
+        /// The agent lacks the Screen Recording permission.
+        public static let permissionDenied = Code(rawValue: "permissionDenied")
+        public static let displayNotFound = Code(rawValue: "displayNotFound")
+        public static let encoderFailed = Code(rawValue: "encoderFailed")
+        /// This agent has nothing to capture with.
+        public static let noSource = Code(rawValue: "noSource")
+        /// Anything else; `message` has the detail.
+        public static let other = Code(rawValue: "other")
+
+        public init(from decoder: any Decoder) throws {
+            rawValue = try decoder.singleValueContainer().decode(String.self)
+        }
+
+        public func encode(to encoder: any Encoder) throws {
+            var container = encoder.singleValueContainer()
+            try container.encode(rawValue)
+        }
+    }
+
+    public var code: Code
+    public var message: String
+
+    public init(code: Code, message: String = "") {
+        self.code = code
+        self.message = message
     }
 }
 

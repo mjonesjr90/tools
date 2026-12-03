@@ -33,6 +33,8 @@ public struct ClientHandshake: Sendable {
         case established(HelloAck)
         /// The agent announced a (new) video configuration.
         case configured(VideoConfig)
+        /// The agent could not start video. The session is back to `ready`; ask again with `requestVideo`.
+        case videoFailed(VideoFailed)
         /// The handshake failed; close the connection.
         case fail(Reject)
     }
@@ -71,7 +73,8 @@ public struct ClientHandshake: Sendable {
     public mutating func receive(_ message: ControlMessage) -> [Action] {
         if case .failed = state { return [] }
         switch message {
-        case .ping, .pong, .bye, .unknown:
+        case .ping, .pong, .bye, .unknown, .inputStatus:
+            // `inputStatus` is not part of the handshake; the session handles it.
             return []
 
         case .reject(let reject):
@@ -102,6 +105,18 @@ public struct ClientHandshake: Sendable {
                 return [.configured(config)]
             default:
                 return fail(.protocolError, "unexpected videoConfig")
+            }
+
+        case .videoFailed(let failure):
+            switch state {
+            case .awaitingConfig(let ack), .streaming(let ack, _):
+                state = .ready(ack)
+                return [.videoFailed(failure)]
+            case .ready:
+                // A late answer to a request we no longer wait for.
+                return [.videoFailed(failure)]
+            default:
+                return fail(.protocolError, "unexpected videoFailed")
             }
 
         case .hello, .startVideo, .requestKeyframe, .stats:
@@ -237,7 +252,7 @@ public struct AgentHandshake: Sendable {
             if case .awaitingHello = state { return reject(.protocolError, "stats before hello") }
             return [.stats(stats)]
 
-        case .helloAck, .reject, .videoConfig:
+        case .helloAck, .reject, .videoConfig, .inputStatus, .videoFailed:
             return reject(.protocolError, "client sent an agent-only message")
         }
     }
@@ -253,12 +268,12 @@ public struct AgentHandshake: Sendable {
         }
     }
 
-    /// The video source could not start. The session stays connected without video.
-    public mutating func videoFailed() -> [Action] {
-        if case .startingVideo(let version) = state {
-            state = .ready(version: version)
-        }
-        return []
+    /// The video source could not start. The session stays connected without video, and the
+    /// client is told why so it can stop waiting.
+    public mutating func videoFailed(_ failure: VideoFailed) -> [Action] {
+        guard case .startingVideo(let version) = state else { return [] }
+        state = .ready(version: version)
+        return [.send(.videoFailed(failure))]
     }
 
     /// The session's timer fired while waiting for `hello`.

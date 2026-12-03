@@ -62,6 +62,9 @@ public actor ClientSession {
     public enum Event: Sendable, Equatable {
         case state(State)
         case roundTrip(RoundTrip)
+        /// The agent could not start video (it says why). The session stays connected in `.ready`;
+        /// call `requestVideo` to try again.
+        case videoFailed(VideoFailed)
     }
 
     /// State changes and measurements, in order. **Single consumer.** Finishes when the session ends.
@@ -337,6 +340,8 @@ public actor ClientSession {
                 startPinging()
             case .configured:
                 startVideoTimer()
+            case .videoFailed(let failure):
+                eventContinuation.yield(.videoFailed(failure))
             case .fail(let reject):
                 if endReason == nil {
                     endReason = reject.code == .timeout ? .timedOut : .rejected(reject)
