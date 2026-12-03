@@ -25,10 +25,16 @@ public struct QUICTransport: Transport {
         }
         // Set when our verifier says no, so the failure can be told apart from an unreachable peer.
         let refused = Flag()
-        let quic = makeProtocol(isListener: false) { refused.set() }
+        let (states, continuation) = AsyncStream<NetworkConnection<QUIC>.State>.makeStream()
+        // A refusal ends the attempt at once. On macOS 27 the connection then fails with a TLS error by itself,
+        // but on macOS 26 it can sit in `.preparing` until the connect timeout, which callers would read as an
+        // unreachable peer instead of the wrong one.
+        let quic = makeProtocol(isListener: false) {
+            refused.set()
+            continuation.finish()
+        }
         let connection = NetworkConnection(to: .hostPort(host: NWEndpoint.Host(endpoint.host), port: port)) { quic }
 
-        let (states, continuation) = AsyncStream<NetworkConnection<QUIC>.State>.makeStream()
         connection.onStateUpdate { _, state in continuation.yield(state) }
         _ = connection.start()
 

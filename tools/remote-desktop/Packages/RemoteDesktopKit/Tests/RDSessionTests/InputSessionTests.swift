@@ -152,6 +152,9 @@ import Testing
         let rig = try await Rig(hello: Samples.hello, video: nil)
         let agent = try await within { try await rig.harness.agent.value }
         try await eventually { await agent.client != nil }
+        // The agent knows the client before the client has read the HelloAck; wait for that side too.
+        let client = rig.client
+        try await eventually { if case .ready = await client.state { true } else { false } }
         // The agent advertises input (it has a sink) but this viewer didn't ask for it.
         guard case .ready(let ack) = await rig.client.state else {
             Issue.record("expected ready")

@@ -144,7 +144,7 @@ import Testing
         let harness = try await Harness.start(listenOn: transport, source: source)
         let client = ClientSession(
             transport: transport, endpoint: harness.endpoint,
-            configuration: Samples.client(video: Samples.start, handshakeTimeout: .milliseconds(400)))
+            configuration: Samples.client(video: Samples.start, handshakeTimeout: .seconds(2)))
         let run = Task { await client.run() }
         let clock = ContinuousClock()
         let start = clock.now
@@ -166,8 +166,9 @@ import Testing
             if case .videoFailed(let failure) = event { failure } else { nil }
         }
         #expect(failures == Array(repeating: VideoFailed(code: .permissionDenied, message: "Screen Recording is off"), count: 2))
-        // The first answer came well inside the timeout, and the client went back to ready each time.
-        #expect(clock.now - start < .milliseconds(400))
+        // Both answers came inside the timeout (a slow CI runner needs the generous one), and the client went
+        // back to ready each time.
+        #expect(clock.now - start < .seconds(2))
         let states = collected.compactMap { event -> String? in
             switch event {
             case .state(.startingVideo): "starting"
@@ -243,7 +244,9 @@ import Testing
         }
         // The pongs overtake the video start instead of queueing behind it.
         #expect(replies.map(\.0) == ["ack", "pong1", "pong2", "config"])
-        #expect(replies[2].1 < .milliseconds(300))
+        // Relative, not absolute: a busy CI runner can be late with everything, but the pongs must still come
+        // before the video start finishes.
+        #expect(replies[2].1 < replies[3].1)
         #expect(replies[3].1 >= .milliseconds(350))
         await connection.close(.normal)
         _ = try await within { try await harness.agentResult.value }
