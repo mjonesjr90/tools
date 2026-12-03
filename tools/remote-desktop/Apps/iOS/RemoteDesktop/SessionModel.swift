@@ -1,6 +1,7 @@
 import AVFoundation
 import Foundation
 import Observation
+import RDInput
 import RDMedia
 import RDProtocol
 import RDSession
@@ -19,7 +20,33 @@ final class SessionModel {
         case ended(String)
     }
 
+    /// How touches on the picture are read (M2-DESIGN §4.2). Persisted; trackpad by default.
+    enum InputMode: String, CaseIterable, Identifiable {
+        case trackpad
+        case direct
+        var id: Self { self }
+    }
+
     private(set) var phase: Phase = .idle
+    var inputMode: InputMode = InputMode(rawValue: UserDefaults.standard.string(forKey: "rd.inputMode") ?? "") ?? .trackpad {
+        didSet {
+            UserDefaults.standard.set(inputMode.rawValue, forKey: "rd.inputMode")
+            if oldValue != inputMode { send(.releaseAll) }
+        }
+    }
+    /// Whether the Mac accepts input, and why not. `nil` until the agent says (or if it predates M2).
+    private(set) var inputStatus: InputStatus?
+    /// Latest cursor report; drawn locally from M4 on.
+    private(set) var cursor: CursorReport?
+    /// Set when the Mac could not start video; the session stays connected so Retry needs no reconnect.
+    private(set) var videoFailed: VideoFailed?
+    /// Maps view points on the picture to normalized Mac display coordinates (direct touch, M4 cursor).
+    private(set) var viewport = ViewportMapping(videoSize: CGSize(width: 16, height: 10), viewSize: CGSize(width: 16, height: 10))
+    /// Input events handed to the session, for the stats overlay.
+    private(set) var inputEventsSent = 0
+    var trackpadConfiguration: TrackpadConfiguration = SessionModel.loadTrackpadConfiguration() {
+        didSet { SessionModel.saveTrackpadConfiguration(trackpadConfiguration) }
+    }
     private(set) var roundTrip: RoundTrip?
     private(set) var endpoint: Endpoint?
     private(set) var stats: ClientStats?
@@ -29,6 +56,7 @@ final class SessionModel {
     @ObservationIgnored private lazy var sink = VideoDisplaySink(layer: displayLayer)
 
     private var session: ClientSession?
+    private var lastVideoRequest: StartVideo?
     private var runTask: Task<Void, Never>?
     /// Set when the app went to the background mid-session, so it reconnects on return.
     private var resumeOnForeground = false
@@ -47,16 +75,22 @@ final class SessionModel {
         roundTrip = nil
         stats = nil
         phase = .connecting
+        inputStatus = nil
+        cursor = nil
+        videoFailed = nil
+        inputEventsSent = 0
         sink.flush(removingImage: true)
 
         let device = UIDevice.current
         let hello = Hello(
             deviceName: device.name, deviceModel: device.model,
             appVersion: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0",
-            capabilities: Capabilities(maxVideoWidth: 3840, maxVideoHeight: 2160, maxFps: fps))
+            capabilities: Capabilities(maxVideoWidth: 3840, maxVideoHeight: 2160, maxFps: fps,
+                                      features: [Capabilities.inputFeature]))
         // Ask for the screen's native pixel size, long side first: the Mac's display is landscape and the
         // agent fits it inside this box.
         let (maxWidth, maxHeight) = Self.nativeVideoBox()
+        lastVideoRequest = StartVideo(maxWidth: maxWidth, maxHeight: maxHeight, fps: fps)
         let session = ClientSession(
             transport: QUICTransport(tls: .insecure()), endpoint: endpoint,
             configuration: .init(hello: hello, video: StartVideo(maxWidth: maxWidth, maxHeight: maxHeight, fps: fps)))
@@ -90,8 +124,41 @@ final class SessionModel {
         }
     }
 
+    /// True when the Mac accepts input. View-only otherwise (no Accessibility, control switched off, or an M1 agent).
+    /// `VideoConfig.epoch` of the picture on screen.
+    var videoEpoch: UInt8 {
+        if case .streaming(_, let config) = phase { return config.epoch }
+        return 0
+    }
+
+    var canControl: Bool {
+        guard case .streaming = phase else { return false }
+        return inputStatus?.enabled ?? false
+    }
+
+    /// Hands one event to the session. Never waits: touch handlers call this on the main actor.
+    func send(_ event: InputEvent) {
+        guard let session else { return }
+        session.sendInput(event)
+        inputEventsSent += 1
+    }
+
+    /// The size of the view the picture is aspect-fitted into.
+    func setViewSize(_ size: CGSize) {
+        guard size != viewport.viewSize, size.width > 0, size.height > 0 else { return }
+        viewport.viewSize = size
+    }
+
+    /// Asks the Mac to start video again after `videoFailed`.
+    func retryVideo() {
+        guard let session, let video = lastVideoRequest else { return }
+        videoFailed = nil
+        Task { await session.requestVideo(video) }
+    }
+
     func disconnect() {
         guard let session else { return }
+        session.sendInput(.releaseAll)
         self.session = nil
         runTask = nil
         phase = .idle
@@ -121,11 +188,34 @@ final class SessionModel {
             phase = .connected(agentName: ack.agentName, version: ack.version)
         case .state(.streaming(let ack, let config)):
             phase = .streaming(agentName: ack.agentName, config)
+            videoFailed = nil
+            viewport.videoSize = CGSize(width: config.width, height: config.height)
+        case .inputStatus(let status):
+            inputStatus = status
+            if let ms = status.doubleClickMs, ms > 0 {
+                trackpadConfiguration.doubleClickInterval = TimeInterval(ms) / 1000
+            }
+        case .cursor(let report):
+            cursor = report
+        case .videoFailed(let failure):
+            videoFailed = failure
         case .state(.ended(let reason)):
             phase = .ended(Self.describe(reason))
         case .state(.idle):
             break
         }
+    }
+
+    private static func loadTrackpadConfiguration() -> TrackpadConfiguration {
+        var configuration = TrackpadConfiguration()
+        if let natural = UserDefaults.standard.object(forKey: "rd.naturalScrolling") as? Bool {
+            configuration.naturalScrolling = natural
+        }
+        return configuration
+    }
+
+    private static func saveTrackpadConfiguration(_ configuration: TrackpadConfiguration) {
+        UserDefaults.standard.set(configuration.naturalScrolling, forKey: "rd.naturalScrolling")
     }
 
     private static func nativeVideoBox() -> (Int, Int) {
