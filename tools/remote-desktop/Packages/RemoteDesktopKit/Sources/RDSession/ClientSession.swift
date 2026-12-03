@@ -93,6 +93,12 @@ public actor ClientSession {
     /// latest value is kept for a slow consumer. **Single consumer.** Finishes when the session ends.
     public nonisolated let stats: AsyncStream<ClientStats>
 
+    /// What the agent says about its side of the link (M4): target and sent bitrate, frame rate,
+    /// path, rate-control state. About once a second while streaming, from an agent that has it,
+    /// and only if this side's `Hello` lists `Capabilities.agentStatsFeature`. Only the latest
+    /// value is kept for a slow consumer. **Single consumer.** Finishes when the session ends.
+    public nonisolated let agentStats: AsyncStream<AgentStats>
+
     public private(set) var state: State = .idle
     /// The agent's latest `inputStatus`, or `nil` if it has not sent one (it has no input support,
     /// or this side's hello did not list `"input"`).
@@ -127,6 +133,7 @@ public actor ClientSession {
 
     private let frameContinuation: AsyncStream<EncodedFrame>.Continuation
     private let statsContinuation: AsyncStream<ClientStats>.Continuation
+    private let agentStatsContinuation: AsyncStream<AgentStats>.Continuation
     private var reorder: FrameReorderBuffer
     private var inboundTask: Task<Void, Never>?
     private var videoTimerTask: Task<Void, Never>?
@@ -171,6 +178,7 @@ public actor ClientSession {
         (frames, frameContinuation) = AsyncStream.makeStream(
             bufferingPolicy: .bufferingOldest(configuration.frameBufferLimit))
         (stats, statsContinuation) = AsyncStream.makeStream(bufferingPolicy: .bufferingNewest(1))
+        (agentStats, agentStatsContinuation) = AsyncStream.makeStream(bufferingPolicy: .bufferingNewest(1))
         (inputSignal, inputSignalContinuation) = AsyncStream.makeStream(bufferingPolicy: .bufferingNewest(1))
     }
 
@@ -492,6 +500,8 @@ public actor ClientSession {
             guard status != inputStatus else { break }
             inputStatus = status
             eventContinuation.yield(.inputStatus(status))
+        case .agentStats(let stats):
+            agentStatsContinuation.yield(stats)
         default:
             await perform(handshake.receive(message))
             armTimeout()
@@ -590,6 +600,7 @@ public actor ClientSession {
         eventContinuation.finish()
         frameContinuation.finish()
         statsContinuation.finish()
+        agentStatsContinuation.finish()
         return reason
     }
 }

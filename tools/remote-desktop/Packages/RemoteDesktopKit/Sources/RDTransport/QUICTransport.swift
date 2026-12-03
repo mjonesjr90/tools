@@ -407,6 +407,21 @@ private final class QUICConnection: TransportConnection {
         }
     }
 
+    /// The stack's smoothed round-trip time, from `NetworkConnection.dataTransferReport()`.
+    ///
+    /// Measured on macOS 27.2 (docs/M4-DESIGN.md §15): the call works on a QUIC connection, returns
+    /// in well under a millisecond and can be repeated. The report it returns covers a
+    /// zero-length interval (`duration` 0), so every byte and packet counter in it is 0,
+    /// retransmissions included; only the round-trip times are live, in whole milliseconds.
+    /// Hence no `retransmitFraction`, and `nil` when the time is 0 (loopback).
+    func report() async -> TransportReport? {
+        guard let connection = state.withLock({ $0.connection }), connection.state == .ready else { return nil }
+        guard let report = try? await connection.dataTransferReport() else { return nil }
+        let smoothed = report.aggregatePathReport.transportSmoothedRTT
+        guard smoothed > 0, smoothed.isFinite else { return nil }
+        return TransportReport(smoothedRttMs: smoothed * 1000)
+    }
+
     func close(_ code: CloseCode) async {
         if let connection = state.withLock({ $0.connection }) {
             // Always pass a reason: the stack dereferences it, and a nil reason crashes.

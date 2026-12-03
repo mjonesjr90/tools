@@ -372,17 +372,24 @@ import Testing
         #expect(run.controller.setLimits(Self.limits(scaleSteps: false))?.scale == 1)
     }
 
-    @Test func aNewPictureSizeStartsAtFullScale() {
+    @Test func aNewPictureSizeKeepsTheScaleAndItsKeyframeIsNotJudged() {
         var run = Run(Self.limits(start: 400_000))
         run.run(seconds: 2)
         run.run(seconds: 5.25, used: 0.3, Self.refused)
         #expect(run.controller.rate.scale == 0.75)
-        // The client zoomed: a larger box. Scale 1 again, and its keyframe is not judged.
-        let zoomed = run.controller.setLimits(Self.limits(pixels: 3024 * 1964))
-        #expect(zoomed?.scale == 1)
+        run.run(seconds: 2)
+        // The client zoomed: a larger box. The scale multiplies that one too.
+        #expect(run.controller.setLimits(Self.limits(pixels: 3024 * 1964)) == nil)
         let before = run.controller.rate
+        #expect(before.scale == 0.75)
+        // The restart's keyframe: two seconds in which nothing is judged at all…
         run.run(seconds: 1.75, used: 0.3, Self.refused)
         #expect(run.controller.rate == before)
+        // …and then five seconds of trouble for the next step, counted from there.
+        run.run(seconds: 4.75, used: 0.3, Self.refused)
+        #expect(run.controller.rate.scale == 0.75)
+        run.run(seconds: 0.5, used: 0.3, Self.refused)
+        #expect(run.controller.rate.scale == 0.5)
     }
 
     // MARK: Invariants

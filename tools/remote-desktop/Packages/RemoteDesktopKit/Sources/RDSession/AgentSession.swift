@@ -32,6 +32,9 @@ public actor AgentSession {
         public var inputStatusPollInterval: Duration
         /// How often `agentStats` is published while video is streaming.
         public var statsInterval: Duration = .seconds(1)
+        /// Whether the session adapts the video bitrate, frame rate and resolution to the link
+        /// (M4). `.fixed` leaves the source alone, as before.
+        public var rateControl: RateControlPolicy = .fixed
 
         public init(
             agentName: String, capabilities: Capabilities, sessionID: String = UUID().uuidString,
@@ -93,6 +96,34 @@ public actor AgentSession {
     private var gate: FrameGate?
     private var earlierGates = FrameGate.Counters()
     private var statsTask: Task<Void, Never>?
+    private var lastStatsAt: ContinuousClock.Instant?
+    /// The viewer listed `"agentStats"`.
+    private var wantsAgentStats = false
+
+    /// Rate control, once the first stream has started under an adaptive policy.
+    private struct RateState {
+        var controller: RateController
+        var startedAt: ContinuousClock.Instant
+        /// The gate totals when the controller was last fed.
+        var lastCounters: FrameGate.Counters
+    }
+    private var rate: RateState?
+    /// The viewer's newest request after negotiation (codec, cursor), before the resolution step:
+    /// what a restart for a new step starts from.
+    private var clientRequest: StartVideo?
+    /// What the running stream was started from, and what the source said about it.
+    private var startedRequest: StartVideo?
+    private var sourceMaxFps = 60
+    private var fullPixelCount = 0
+    private var streamCodec = VideoCodec.h264
+    private var path = AgentStats.Path.unknown
+    private var relayRegion: String?
+    private var transportReport: TransportReport?
+    /// From the viewer's stats: latency waits for the next sample, the rest is its last word.
+    private var pendingClientLatencyMs: Double?
+    private var clientRttMs: Double?
+    private var clientNetwork: String?
+    private var clientConstrained = false
 
     private var handshake: AgentHandshake
     private var control: FramedStream?
@@ -138,6 +169,8 @@ public actor AgentSession {
         var capabilities = configuration.capabilities
         capabilities.features.removeAll { $0 == Capabilities.inputFeature }
         if inputSink != nil { capabilities.features.append(Capabilities.inputFeature) }
+        // No pointer shapes can be sent yet (step 11), so no viewer may be told to draw its own.
+        capabilities.features.removeAll { $0 == Capabilities.cursorFeature }
         // `stopVideo` is handled here, whatever the source is.
         capabilities.features.removeAll { $0 == Capabilities.stopVideoFeature }
         capabilities.features.append(Capabilities.stopVideoFeature)
@@ -285,6 +318,11 @@ public actor AgentSession {
         where inputSink != nil && hello.capabilities.features.contains(Capabilities.inputFeature) {
             inputNegotiated = true
         }
+        for case .established(let hello, _) in actions {
+            // Also before the ack goes out: a pipelined `startVideo` is negotiated against this hello.
+            client = hello
+            wantsAgentStats = hello.capabilities.features.contains(Capabilities.agentStatsFeature)
+        }
         for action in actions {
             switch action {
             case .send(let message):
@@ -301,9 +339,11 @@ public actor AgentSession {
             case .startVideo(let request):
                 scheduleStart(request)
             case .forceKeyframe(let request):
+                keyframeExpected()
                 await source?.requestKeyframe(request)
             case .stats(let stats):
                 eventContinuation.yield(.stats(stats))
+                await note(stats)
             case .stopVideo:
                 await stopVideo()
             case .fail(let reject):
@@ -317,21 +357,24 @@ public actor AgentSession {
     /// first round-trip measurements, so it runs on its own task.
     private func scheduleStart(_ request: StartVideo) {
         pendingStart = request
+        // The newest word wins: a stop that came before this request no longer applies.
+        stopAfterStart = false
         guard startTask == nil else { return }
         startTask = Task { await self.runStarts() }
     }
 
     private func runStarts() async {
-        while let request = pendingStart, endReason == nil {
-            pendingStart = nil
-            await startVideo(request)
-            if stopAfterStart {
+        while endReason == nil {
+            if let request = pendingStart {
+                pendingStart = nil
+                await startVideo(request)
+            } else if stopAfterStart {
+                // A `stopVideo` arrived while this task had a start in flight, or before it got to run.
                 stopAfterStart = false
-                // Unless the viewer has asked again since: then the next round reconfigures.
-                if pendingStart == nil, endReason == nil {
-                    videoTask?.cancel()
-                    await source?.stop()
-                }
+                videoTask?.cancel()
+                await source?.stop()
+            } else {
+                break
             }
         }
         startTask = nil
@@ -356,13 +399,41 @@ public actor AgentSession {
             eventContinuation.yield(.videoFailed(failure.message))
             return
         }
+        let policy = configuration.rateControl
+        let negotiated = negotiate(request)
+        clientRequest = negotiated
+        // What the source is asked for: the viewer's box times the resolution step, and the
+        // bitrate rate control is at (or will start at).
+        var effective = negotiated
+        let scale = policy.isAdaptive ? rate?.controller.rate.scale ?? 1 : 1
+        if policy.isAdaptive {
+            effective.maxWidth = Self.scaled(negotiated.maxWidth, by: scale)
+            effective.maxHeight = Self.scaled(negotiated.maxHeight, by: scale)
+            effective.maxBitrate = rate?.controller.rate.bitrate ?? firstBitrate(for: negotiated)
+        }
         do {
             let gate = FrameGate()
-            let video = try await source.start(request, gate: gate)
+            var video = try await source.start(effective, gate: gate)
             guard endReason == nil else {
                 // The session ended while capture was starting; `run()` has already stopped the source once.
                 await source.stop()
                 return
+            }
+            if policy.isAdaptive {
+                // Size the limits for this stream and put the source at the controller's rate.
+                // The configuration the viewer gets says what the stream really starts at.
+                let target = adoptStream(video.config, from: negotiated, scale: scale)
+                if target.bitrate != video.config.bitrate || target.fps != video.config.fps {
+                    await source.setRate(bitrate: target.bitrate, fps: target.fps)
+                }
+                video.config.bitrate = target.bitrate
+                video.config.fps = target.fps
+                guard endReason == nil else {
+                    await source.stop()
+                    return
+                }
+                // The new limits moved the resolution step (rare): start once more at that size.
+                if target.scale != scale, pendingStart == nil, !stopAfterStart { pendingStart = negotiated }
             }
             // The viewer sent `stopVideo` while capture was starting; `runStarts` stops the source.
             if case .ready = handshake.state { return }
@@ -376,10 +447,11 @@ public actor AgentSession {
             startStatsLoop()
             let previous = videoTask
             previous?.cancel()
+            let stream = video
             videoTask = Task {
                 // Never two senders at once: frame IDs must go out in order.
                 await previous?.value
-                await self.sendFrames(of: video, gate: gate)
+                await self.sendFrames(of: stream, gate: gate)
             }
         } catch {
             let failure =
@@ -388,6 +460,27 @@ public actor AgentSession {
             await perform(handshake.videoFailed(failure))
             eventContinuation.yield(.videoFailed(failure.message))
         }
+    }
+
+    /// Settles what the two sides can do, so the source does not have to look at capabilities:
+    /// the codec both support, and the pointer drawn by the viewer only if both sides can.
+    private func negotiate(_ request: StartVideo) -> StartVideo {
+        var request = request
+        let agent = handshake.configuration.capabilities
+        request.codec = negotiateCodec(
+            requested: request.codec, client: client?.capabilities.videoCodecs ?? [], agent: agent.videoCodecs)
+        let bothDrawCursors =
+            agent.features.contains(Capabilities.cursorFeature)
+            && client?.capabilities.features.contains(Capabilities.cursorFeature) == true
+        // `nil` is "in the video", as for every request before M4.
+        request.cursor = request.cursor == StartVideo.cursorLocal && bothDrawCursors ? StartVideo.cursorLocal : nil
+        return request
+    }
+
+    private static func scaled(_ length: Int, by scale: Double) -> Int {
+        guard scale != 1 else { return length }
+        // Even, as encoders want.
+        return max(Int((Double(length) * scale / 2).rounded()) * 2, 2)
     }
 
     /// Sends each frame on its own unidirectional stream: kind byte, header, parameter sets,
@@ -438,27 +531,189 @@ public actor AgentSession {
         timeline[keyPath: point] = (ContinuousClock.now - runStartedAt).milliseconds
     }
 
+    /// One timer for rate control (every `RateControlPolicy.interval`) and the stats (every
+    /// `Configuration.statsInterval`).
     private func startStatsLoop() {
         guard statsTask == nil else { return }
-        let interval = configuration.statsInterval
+        let policy = configuration.rateControl
+        let interval = policy.isAdaptive ? min(policy.interval, configuration.statsInterval) : configuration.statsInterval
         statsTask = Task { [weak self] in
             while !Task.isCancelled {
                 do { try await Task.sleep(for: interval) } catch { return }
-                await self?.publishStats()
+                await self?.tick()
             }
         }
     }
 
-    private func publishStats() {
+    private func tick() async {
+        guard endReason == nil, case .streaming = handshake.state else { return }
+        await feedRateController()
+        let now = ContinuousClock.now
+        if let lastStatsAt, now - lastStatsAt < configuration.statsInterval { return }
+        lastStatsAt = now
+        // Once a second is as often as the transport is asked. A transport that measures nothing
+        // leaves what `setTransportReport` was given.
+        if let report = await connection.report() { transportReport = report }
+        await publishStats()
+    }
+
+    private func publishStats() async {
         guard endReason == nil, case .streaming(_, let config) = handshake.state else { return }
         let second = meter.lastSecond(now: .now)
+        let counters = gateTotals
+        let target = rate?.controller.rate ?? VideoRate(bitrate: config.bitrate, fps: config.fps)
+        let stats = AgentStats(
+            targetBitrate: target.bitrate, sentBitrate: second.bitrate, encodedFps: second.fps, targetFps: target.fps,
+            framesSkipped: counters.refused, framesDroppedByEncoder: counters.abandoned,
+            sendDelayMs: second.worstDelayMs, scale: target.scale, path: path, relayRegion: relayRegion,
+            state: rate?.controller.state.rawValue ?? "fixed", transportRttMs: transportReport?.smoothedRttMs,
+            retransmitPercent: transportReport?.retransmitFraction.map { $0 * 100 }, reason: rate?.controller.lastReason)
+        agentStatsContinuation.yield(stats)
+        if wantsAgentStats { try? await control?.send(.agentStats(stats)) }
+    }
+
+    private var gateTotals: FrameGate.Counters {
         var counters = earlierGates
         if let gate { counters.add(gate.counters) }
-        agentStatsContinuation.yield(
-            AgentStats(
-                targetBitrate: config.bitrate, sentBitrate: second.bitrate, encodedFps: second.fps, targetFps: config.fps,
-                framesSkipped: counters.refused, framesDroppedByEncoder: counters.abandoned,
-                sendDelayMs: second.worstDelayMs, scale: 1, path: .unknown, state: "fixed"))
+        return counters
+    }
+
+    // MARK: Rate control
+
+    /// Tells the session how the viewer reaches this Mac, from the app's Tailscale poll. Shown in
+    /// `agentStats`; a relayed path also lowers the bitrate ceiling and the frame rate.
+    public func setPath(_ path: AgentStats.Path, relayRegion: String? = nil) async {
+        guard path != self.path || relayRegion != self.relayRegion else { return }
+        self.path = path
+        self.relayRegion = relayRegion
+        await limitsChanged()
+    }
+
+    /// For a transport that cannot answer `TransportConnection.report()` itself: what is known
+    /// about the connection from elsewhere. The session asks its connection once a second, and
+    /// an answer from there replaces this.
+    public func setTransportReport(rttMs: Double?, retransmitFraction: Double?) {
+        transportReport = TransportReport(smoothedRttMs: rttMs, retransmitFraction: retransmitFraction)
+    }
+
+    /// The rate the session last asked the source for, once adaptive rate control is running.
+    public var videoRate: VideoRate? { rate?.controller.rate }
+
+    /// Where the first stream starts, before there is a controller: the policy's start value
+    /// under every ceiling that is already known.
+    private func firstBitrate(for request: StartVideo) -> Int {
+        let policy = configuration.rateControl
+        let ceilings = [policy.maxBitrate, request.maxBitrate] + pathCeilings(for: request)
+        let start = policy.startBitrate ?? RateController.Limits.firstConnectBitrate
+        return max(ceilings.compactMap { $0 }.reduce(start, min), 1)
+    }
+
+    private func pathCeilings(for request: StartVideo?) -> [Int?] {
+        let policy = configuration.rateControl
+        return [
+            path == .relay ? policy.relayMaxBitrate : nil,
+            clientConstrained ? policy.constrainedMaxBitrate : nil,
+            // The viewer's own ceiling, when it sends one, is its answer for cellular.
+            clientNetwork == "cellular" && request?.maxBitrate == nil ? policy.cellularMaxBitrate : nil,
+        ]
+    }
+
+    private func limits() -> RateController.Limits {
+        let policy = configuration.rateControl
+        var maxFps = sourceMaxFps
+        // Above 5 megapixels the encoder cannot keep 60 fps; a relay or Low Data Mode should not try.
+        if fullPixelCount > 5_000_000 || path == .relay || clientConstrained { maxFps = min(maxFps, 30) }
+        // The quality ceiling: more bits than this buy nothing visible at this size.
+        let quality = VideoEncoder.Configuration.defaultBitrate(codec: streamCodec, width: fullPixelCount, height: 1, fps: maxFps)
+        let ceilings = [policy.maxBitrate, clientRequest?.maxBitrate] + pathCeilings(for: clientRequest)
+        return RateController.Limits(
+            minBitrate: policy.minBitrate, maxBitrate: ceilings.compactMap { $0 }.reduce(quality, min),
+            startBitrate: policy.startBitrate, maxFps: maxFps,
+            allowsScaleSteps: wantsAgentStats || policy.scaleStepsForLegacyClients, pixelCount: fullPixelCount)
+    }
+
+    /// A stream has started: sizes the limits for it and creates the controller, or tells the
+    /// one there is.
+    /// - Returns: The rate the stream should run at.
+    private func adoptStream(_ config: VideoConfig, from request: StartVideo, scale: Double) -> VideoRate {
+        sourceMaxFps = max(config.fps, 1)
+        streamCodec = VideoCodec(rawValue: config.codec) ?? .h264
+        // A restart of the same request for a resolution step keeps the size it was measured at
+        // full scale; rounding must not make it look like another stream.
+        if request != startedRequest || scale == 1 || fullPixelCount == 0 {
+            fullPixelCount = max(Int((Double(config.width * config.height) / (scale * scale)).rounded()), 1)
+        }
+        startedRequest = request
+        let now = ContinuousClock.now
+        if var state = rate {
+            _ = state.controller.setLimits(limits())
+            state.controller.keyframeExpected(at: now - state.startedAt)
+            rate = state
+        } else {
+            rate = RateState(
+                controller: RateController(limits: limits(), tuning: configuration.rateControl.tuning), startedAt: now,
+                lastCounters: gateTotals)
+        }
+        return rate?.controller.rate ?? VideoRate(bitrate: config.bitrate, fps: config.fps)
+    }
+
+    private func feedRateController() async {
+        // Not while a start is in flight: its keyframe and its new gate belong to the next stream.
+        guard var state = rate, startTask == nil else { return }
+        let now = ContinuousClock.now
+        let interval = meter.takeInterval(now: now)
+        let totals = gateTotals
+        let last = state.lastCounters
+        let refused = Int(totals.refused &- last.refused)
+        let sample = RateController.Sample(
+            time: now - state.startedAt, sentBytes: interval.bytes,
+            framesOffered: Int(totals.entered &- last.entered) + refused, framesRefused: refused,
+            framesDroppedByEncoder: Int(totals.abandoned &- last.abandoned), sendDelayMs: interval.worstDelayMs,
+            clientLatencyMs: pendingClientLatencyMs, rttMs: clientRttMs ?? transportReport?.smoothedRttMs,
+            retransmitFraction: transportReport?.retransmitFraction)
+        pendingClientLatencyMs = nil
+        let before = state.controller.rate
+        let change = state.controller.update(sample)
+        state.lastCounters = totals
+        rate = state
+        if let change { await apply(change, from: before) }
+    }
+
+    /// The ceilings moved (path, the viewer's network): the controller clamps at once.
+    private func limitsChanged() async {
+        guard var state = rate else { return }
+        let before = state.controller.rate
+        let change = state.controller.setLimits(limits())
+        rate = state
+        if let change { await apply(change, from: before) }
+    }
+
+    private func apply(_ new: VideoRate, from old: VideoRate) async {
+        guard endReason == nil, case .streaming = handshake.state else { return }
+        if new.scale != old.scale, let clientRequest {
+            // A resolution step is a restart: new epoch, new `videoConfig`, keyframe. The start
+            // itself passes the bitrate and frame rate on.
+            scheduleStart(clientRequest)
+        } else if new.bitrate != old.bitrate || new.fps != old.fps {
+            await source?.setRate(bitrate: new.bitrate, fps: new.fps)
+        }
+    }
+
+    private func keyframeExpected() {
+        guard var state = rate else { return }
+        state.controller.keyframeExpected(at: ContinuousClock.now - state.startedAt)
+        rate = state
+    }
+
+    /// The viewer's stats: its latency feeds the next sample, its network sets ceilings.
+    private func note(_ stats: ClientStats) async {
+        if stats.latencyMs > 0 { pendingClientLatencyMs = stats.latencyMs }
+        if stats.rttMs > 0 { clientRttMs = stats.rttMs }
+        let constrained = stats.constrained ?? false
+        guard stats.network != clientNetwork || constrained != clientConstrained else { return }
+        clientNetwork = stats.network
+        clientConstrained = constrained
+        await limitsChanged()
     }
 
     /// Records the failure and closes: immediately for a timeout, otherwise after a short grace

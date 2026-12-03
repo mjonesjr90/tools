@@ -84,6 +84,12 @@ actor FakeVideoSource: VideoSource {
     private let startDelay: Duration?
     private let (keyframeSignal, keyframeContinuation) = AsyncStream<RequestKeyframe>.makeStream()
     private var frameContinuation: AsyncStream<EncodedFrame>.Continuation?
+    /// Every `setRate` the session made.
+    private(set) var rateChanges: [VideoRate] = []
+    /// What the "encoder" is set to: from the start request, then from `setRate`.
+    private(set) var currentRate = VideoRate(bitrate: 8_000_000, fps: 30)
+    private var pump: Task<Void, Never>?
+    private var needsKeyframe = true
 
     struct StartFailed: Error, VideoFailureConvertible {
         var videoFailure: VideoFailed { VideoFailed(code: .permissionDenied, message: "Screen Recording is off") }
@@ -105,10 +111,44 @@ actor FakeVideoSource: VideoSource {
         let (frames, continuation) = AsyncStream<EncodedFrame>.makeStream()
         frameContinuation = continuation
         gates.append(gate)
+        needsKeyframe = true
+        currentRate = VideoRate(bitrate: request.maxBitrate ?? 8_000_000, fps: request.fps)
         let config = VideoConfig(
-            epoch: UInt8(startRequests.count - 1), width: request.maxWidth, height: request.maxHeight,
-            fps: request.fps, bitrate: 8_000_000, displayID: request.displayID ?? 1)
+            epoch: UInt8(startRequests.count - 1), codec: request.codec, width: request.maxWidth, height: request.maxHeight,
+            fps: request.fps, bitrate: currentRate.bitrate, displayID: request.displayID ?? 1, cursor: request.cursor)
         return VideoStream(config: config, frames: frames)
+    }
+
+    func setRate(bitrate: Int, fps: Int) async {
+        currentRate = VideoRate(bitrate: bitrate, fps: fps)
+        rateChanges.append(currentRate)
+    }
+
+    /// Behaves like a busy screen from here on: emits frames in real time at the current frame
+    /// rate, each as large as the current bitrate allows (times `share`), through the gate.
+    func startPumping(share: Double = 1) {
+        pump?.cancel()
+        pump = Task { [weak self] in
+            var index = 0
+            while !Task.isCancelled {
+                guard let interval = await self?.pumpOne(index, share: share) else { return }
+                index += 1
+                try? await Task.sleep(for: interval)
+            }
+        }
+    }
+
+    func stopPumping() {
+        pump?.cancel()
+        pump = nil
+    }
+
+    private func pumpOne(_ index: Int, share: Double) -> Duration {
+        let size = Int(Double(currentRate.bitrate) * share / 8 / Double(currentRate.fps))
+        if frameContinuation != nil, emit(sourceFrame(index, keyframe: needsKeyframe, payloadSize: size)) {
+            needsKeyframe = false
+        }
+        return .seconds(1) / currentRate.fps
     }
 
     func requestKeyframe(_ request: RequestKeyframe) async {
@@ -118,6 +158,7 @@ actor FakeVideoSource: VideoSource {
 
     func stop() async {
         stopCount += 1
+        needsKeyframe = true
         frameContinuation?.finish()
         frameContinuation = nil
     }

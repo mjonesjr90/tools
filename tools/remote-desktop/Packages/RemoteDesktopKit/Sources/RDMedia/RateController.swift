@@ -199,7 +199,8 @@ public struct RateController: Sendable {
     }
 
     /// New ceilings or a new picture size (the path changed, the client sent a ceiling or asked
-    /// for another box). Clamps at once.
+    /// for another box). Clamps at once. A changed `pixelCount` means the stream restarted with a
+    /// keyframe, so nothing is judged for `Tuning.keyframeGrace`.
     /// - Returns: The new rate if it changed.
     public mutating func setLimits(_ limits: Limits) -> VideoRate? {
         guard limits != self.limits else { return nil }
@@ -212,8 +213,8 @@ public struct RateController: Sendable {
         if rate.bitrate >= limits.maxBitrate { leftRampUp = true }
         if !limits.allowsScaleSteps { rate.scale = 1 }
         if sizeChanged {
-            // Another stream, in effect: it starts with a keyframe and at full size.
-            rate.scale = 1
+            // The client asked for another box: a restart with a keyframe. The scale stays, it
+            // multiplies whatever box the client asks for.
             floorOveruseSince = nil
             lastScaleChangeAt = lastSampleAt
             graceUntil = lastSampleAt + tuning.keyframeGrace

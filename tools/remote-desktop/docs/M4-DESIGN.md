@@ -865,3 +865,36 @@ archive changes; they are not part of these steps.
 - The start frame rate is the full rate unless the start bitrate is under the 0.012 bit/px mark. "Relay and Low
   Data Mode start at 30" is therefore the session's job: it passes `maxFps: 30` for those (steps 8 and 13).
 - `Sample.rttMs` is carried for the log; no rule uses it. `State.floor` wins over `backoff`.
+
+**Step 5 (rate control in the session, `ThrottledTransport`).**
+
+- **`dataTransferReport` (settles §4.1 [A]):** `NetworkConnection.dataTransferReport()` works on a QUIC
+  connection, answers in under 1 ms and can be asked again and again. It covers a zero-length interval, so
+  every byte and packet counter is 0: **only the smoothed RTT is live** (whole milliseconds; 0 on loopback,
+  reported as `nil`). There is no retransmit share: `retransmitPercent` stays absent, and the controller runs
+  on the agent's own signals as §4.2 planned. `Transport` gained `report() async -> TransportReport?`
+  (default `nil`); the session asks at the stats rate. `AgentSession.setTransportReport(rttMs:retransmitFraction:)`
+  exists for a transport that cannot answer.
+- `RateControlPolicy` is a struct: `.fixed`, `.adaptive(maxBitrate:minBitrate:startBitrate:)`, plus the
+  ceilings (`relayMaxBitrate` 3 Mbit/s, `cellularMaxBitrate` 8, `constrainedMaxBitrate` 1.5), `interval`,
+  `tuning` and `scaleStepsForLegacyClients` (false: an M3 viewer never gets a resolution step, R3).
+- The session negotiates the request before the source sees it: `codec` is the agreed one, `cursor` is `nil`
+  unless both sides list `"cursor"`, the box is already scaled, and under `.adaptive` **`maxBitrate` is the
+  start bitrate** the source must open its encoder with. The session then writes the controller's bitrate and
+  fps into the `VideoConfig` it sends. Later changes reach the source through
+  `VideoSource.setRate(bitrate:fps:)` (default: no-op); a resolution step is a restart with a smaller box.
+- **The agent strips `"cursor"` from its advertised features until step 11**, whatever the app passes, so no
+  viewer hides a cursor the agent does not report yet.
+- Corrects the step 4 note: a changed `pixelCount` (the viewer's box changed) **keeps the scale**; it only
+  gives keyframe grace and restarts the timers.
+- Landed early, from step 13: the agent acts on `ClientStats.network` / `constrained` and
+  `StartVideo.maxBitrate`; `ClientSession.agentStats` delivers the agent's stats. Relay and Low Data Mode cap
+  the frame rate at 30, as does a picture over 5 MP.
+- `AgentStats.reason` (optional string) says why the last change happened. `AgentSession.setPath` is `async`;
+  `AgentSession.videoRate` shows the current rate.
+- `ThrottledTransport` shapes **only the sends of the side it wraps**: the agent listens through it. One
+  delivery queue per connection keeps the link first in, first out; with a queue per stream, jitter put video
+  frames (one stream each) out of order and the viewer dropped them. Datagrams pass unshaped.
+  `InMemoryTransport.Options.bytesPerSecond` / `latency` wrap both ends in it.
+- A `stopVideo` that crossed a newer `startVideo` no longer stops the new stream (a stale flag in the start loop).
+- The constants are untuned: tuning needs the Mac app's source (step 6) and real links.

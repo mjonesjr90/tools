@@ -179,6 +179,37 @@ final class RecordingVerifier: PeerVerifier {
         await loopback.tearDown()
     }
 
+    /// Settles the `dataTransferReport()` assumption (docs/M4-DESIGN.md §4.1, §15): the call
+    /// works on a QUIC connection, returns at once and can be repeated. It reports a round-trip
+    /// time or nothing (on loopback the time rounds to 0, which is reported as nothing), and
+    /// never a retransmit share.
+    @Test func theTransportReportIsPromptRepeatableAndPlausible() async throws {
+        let loopback = try await Self.makeLoopback()
+        for connection in [loopback.server, loopback.client] {
+            for round in 0..<5 {
+                // Traffic in between, so the stack has round trips to measure.
+                let stream = try await loopback.server.openStream(.unidirectional)
+                try await stream.send(Data(repeating: UInt8(round), count: 100_000), endOfStream: true)
+                let inbound = try await first(loopback.client.inboundStreams)
+                _ = try await within { try await inbound.readToEnd(limit: 200_000) }
+
+                let clock = ContinuousClock()
+                let start = clock.now
+                let report = try await within(.seconds(2) * ciSlack) { await connection.report() }
+                #expect(clock.now - start < .milliseconds(250) * ciSlack)
+                if let report {
+                    let rtt = try #require(report.smoothedRttMs)
+                    #expect(rtt > 0 && rtt < 1000)
+                    #expect(report.retransmitFraction == nil)
+                }
+            }
+        }
+        await loopback.tearDown()
+        // A closed connection reports nothing, and does not hang.
+        let server = loopback.server
+        #expect(try await within(.seconds(2) * ciSlack) { await server.report() } == nil)
+    }
+
     @Test func clientCloseIsObservedByTheAgent() async throws {
         let loopback = try await Self.makeLoopback()
         let server = loopback.server

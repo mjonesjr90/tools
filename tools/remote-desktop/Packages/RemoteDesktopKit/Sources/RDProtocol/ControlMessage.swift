@@ -413,12 +413,16 @@ public struct AgentStats: Sendable, Equatable, Codable {
     /// QUIC's own smoothed round-trip time, when the stack reports it.
     public var transportRttMs: Double?
     public var retransmitPercent: Double?
+    /// Why the rate last changed (`"gate 31% refused"`, `"probe"`), for the detailed overlay and the log.
+    public var reason: String?
 
     public init(
         targetBitrate: Int, sentBitrate: Int = 0, encodedFps: Double = 0, targetFps: Int, framesSkipped: UInt64 = 0,
         framesDroppedByEncoder: UInt64 = 0, sendDelayMs: Double = 0, scale: Double = 1, path: Path = .unknown,
-        relayRegion: String? = nil, state: String = "", transportRttMs: Double? = nil, retransmitPercent: Double? = nil
+        relayRegion: String? = nil, state: String = "", transportRttMs: Double? = nil, retransmitPercent: Double? = nil,
+        reason: String? = nil
     ) {
+        self.reason = reason
         self.targetBitrate = targetBitrate
         self.sentBitrate = sentBitrate
         self.encodedFps = encodedFps
