@@ -927,3 +927,14 @@ archive changes; they are not part of these steps.
 - Warm capture: one `ScreenVideoSource` (`warmWindow` 20 s) serves every session. `stop()` pauses; a `start` with the same display, size, fps, codec and cursor mode resumes with a keyframe of the last picture, restoring bitrate and fps. The cool-down timer tears it down.
 - Revoke of the current device, Disconnect All and Listening off call `shutdown()` at once. The display-wake assertion is released 20 s after a session ends unless a new one started.
 - Loopback (`-rd.selfTestReconnect YES`): the first frame took about 275 ms on the first connection and about 40 ms on the warm second. The first connection's time is mostly the handshake (about 200 ms).
+
+**Step 7 (`TailscalePath`).**
+
+- `TailscaleJSON.parsePath` finds the peer by any of its `TailscaleIPs` (addresses compared as bytes, so two
+  spellings of one IPv6 address match). A non-empty `CurAddr` is direct, otherwise a non-empty `Relay` is the
+  DERP region; neither, or no such peer, is `nil` (unknown). Key names checked against Tailscale on this Mac.
+- A peer that is not exchanging traffic has no `CurAddr` and shows as relayed. During a session the viewer is
+  active, but the very first poll at admission can say "relay" before the direct path is found; the 10 s poll
+  corrects it, and the controller then climbs by probing.
+- A path through a peer relay (`PeerRelay`) has a `CurAddr` and counts as direct.
+- `TailscaleCLI.path(of:)` runs one uncached `status --json` (2 s timeout, like the other calls).

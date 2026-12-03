@@ -1,0 +1,30 @@
+{
+  "Version": "1.104.5-example",
+  "BackendState": "Running",
+  "Self": {
+    "ID": "nEXAMPLEmac0011CNTRL",
+    "DNSName": "example-mac.tail0000.ts.net.",
+    "UserID": 4242424242424242,
+    "TailscaleIPs": ["100.64.0.1", "fd7a:115c:a1e0::1"],
+    "Relay": "nyc",
+    "CurAddr": ""
+  },
+  "Peer": {
+    "nodekey:1111": {
+      "ID": "nEXAMPLEphone11CNTRL", "HostName": "Example Phone", "UserID": 4242424242424242,
+      "TailscaleIPs": ["100.64.0.2", "fd7a:115c:a1e0::2"],
+      "Addrs": null, "CurAddr": "203.0.113.7:41641", "Relay": "nyc", "PeerRelay": "", "Online": true, "Active": true
+    },
+    "nodekey:2222": {
+      "ID": "nEXAMPLEtablet1CNTRL", "HostName": "Example Tablet", "UserID": 4242424242424242,
+      "TailscaleIPs": ["100.64.0.3", "fd7a:115c:a1e0:0:0:0:0:3"],
+      "Addrs": null, "CurAddr": "", "Relay": "fra", "PeerRelay": "", "Online": true, "Active": true
+    },
+    "nodekey:3333": {
+      "ID": "nEXAMPLEoffline1CNTRL", "HostName": "Example Offline", "UserID": 4242424242424242,
+      "TailscaleIPs": ["100.64.0.4"],
+      "CurAddr": "", "Relay": "", "Online": false, "Active": false
+    },
+    "nodekey:4444": {"ID": "nEXAMPLEbare001CNTRL", "HostName": "No Addresses"}
+  }
+}

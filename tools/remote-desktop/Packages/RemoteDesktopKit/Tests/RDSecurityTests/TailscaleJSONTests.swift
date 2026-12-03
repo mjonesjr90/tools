@@ -59,6 +59,42 @@ import Testing
         }
         #expect(throws: TailscaleJSONError.self) { try TailscaleJSON.parseStatus(Data("Tailscale is stopped.".utf8)) }
     }
+
+    // MARK: Path
+
+    @Test func aPeerWithACurrentAddressIsDirect() throws {
+        let status = try Self.fixture("tailscale-status-peers")
+        #expect(try TailscaleJSON.parsePath(status, peerAddress: "100.64.0.2") == TailscalePath(isDirect: true))
+        #expect(try TailscaleJSON.parsePath(status, peerAddress: "fd7a:115c:a1e0::2") == TailscalePath(isDirect: true))
+    }
+
+    @Test func aPeerWithoutOneIsRelayedThroughItsRegion() throws {
+        let status = try Self.fixture("tailscale-status-peers")
+        let relayed = TailscalePath(isDirect: false, relayRegion: "fra")
+        #expect(try TailscaleJSON.parsePath(status, peerAddress: "100.64.0.3") == relayed)
+        // Another spelling of the same IPv6 address.
+        #expect(try TailscaleJSON.parsePath(status, peerAddress: "fd7a:115c:a1e0::3") == relayed)
+    }
+
+    @Test func anUnknownPathIsNil() throws {
+        let status = try Self.fixture("tailscale-status-peers")
+        // Neither an address nor a relay; no such peer; this Mac itself; not an address.
+        for address in ["100.64.0.4", "100.64.0.99", "100.64.0.1", "example-phone", "", "fe80::1%en0"] {
+            #expect(try TailscaleJSON.parsePath(status, peerAddress: address) == nil)
+        }
+        // A status without peers.
+        #expect(try TailscaleJSON.parsePath(try Self.fixture("tailscale-status-stopped"), peerAddress: "100.64.0.2") == nil)
+        #expect(try TailscaleJSON.parsePath(Data(#"{"Peer":[1,2]}"#.utf8), peerAddress: "100.64.0.2") == nil)
+        #expect(try TailscaleJSON.parsePath(Data(#"{"Peer":{"k":7,"l":{"TailscaleIPs":"100.64.0.2"}}}"#.utf8), peerAddress: "100.64.0.2") == nil)
+    }
+
+    @Test func aStatusThatIsNotJSONHasNoPath() {
+        for text in ["", "Tailscale is stopped.", "[1,2]"] {
+            #expect(throws: TailscaleJSONError.malformed("not a JSON object")) {
+                try TailscaleJSON.parsePath(Data(text.utf8), peerAddress: "100.64.0.2")
+            }
+        }
+    }
 }
 
 #if os(macOS)
@@ -136,6 +172,32 @@ import Testing
         let missing = TailscaleCLI(executable: URL(fileURLWithPath: "/nonexistent/tailscale"))
         #expect(await missing.whois(address: "100.64.0.2") == .unavailable("could not start the tool"))
         #expect(await missing.status() == nil)
+    }
+
+    @Test func thePathIsAskedEveryTime() async throws {
+        let status = String(decoding: try TailscaleJSONTests.fixture("tailscale-status-peers"), as: UTF8.self)
+        let counter = FileManager.default.temporaryDirectory.appendingPathComponent("rdkit-count-\(UUID().uuidString)")
+        let tool = try Self.script(
+            """
+            echo run >> '\(counter.path)'
+            if [ "$1" = status ] && [ "$2" = --json ]; then cat <<'JSON'
+            \(status)
+            JSON
+            else exit 2; fi
+            """)
+        defer {
+            try? FileManager.default.removeItem(at: tool)
+            try? FileManager.default.removeItem(at: counter)
+        }
+        let cli = TailscaleCLI(executable: tool)
+        #expect(await cli.path(of: "100.64.0.2") == TailscalePath(isDirect: true))
+        #expect(await cli.path(of: "100.64.0.3") == TailscalePath(isDirect: false, relayRegion: "fra"))
+        #expect(await cli.path(of: "100.64.0.99") == nil)
+        #expect(try String(contentsOf: counter, encoding: .utf8).split(separator: "\n").count == 3)
+        // Not an address: the tool is not started.
+        #expect(await cli.path(of: "example-phone") == nil)
+        #expect(try String(contentsOf: counter, encoding: .utf8).split(separator: "\n").count == 3)
+        #expect(await TailscaleCLI(executable: URL(fileURLWithPath: "/nonexistent/tailscale")).path(of: "100.64.0.2") == nil)
     }
 
     @Test func aFailureIsNotCached() async throws {

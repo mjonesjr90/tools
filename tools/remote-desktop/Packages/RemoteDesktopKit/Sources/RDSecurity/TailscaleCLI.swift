@@ -78,6 +78,15 @@ public struct TailscaleCLI: TailscaleWhois {
         return own
     }
 
+    /// How this Mac reaches the peer at `address` right now: one `tailscale status --json`, never
+    /// cached, because the path changes while a session runs. `nil` if it cannot be told.
+    public func path(of address: String) async -> TailscalePath? {
+        guard Self.isIPLiteral(address), case .success(let output) = await run(["status", "--json"]), output.status == 0 else {
+            return nil
+        }
+        return try? TailscaleJSON.parsePath(output.stdout, peerAddress: address)
+    }
+
     static func isIPLiteral(_ text: String) -> Bool {
         var v4 = in_addr()
         var v6 = in6_addr()
