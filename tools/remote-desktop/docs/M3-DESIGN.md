@@ -951,3 +951,15 @@ Recorded as the steps land. **[V]** here means run in `swift test` on this Mac (
 - `text` cuts the agent name to 64 characters, and further if percent-encoding would push the code past 512
   bytes, so what the Mac shows always parses.
 - `PairingToken` prints as `PairingToken(redacted)` wherever it is interpolated or described.
+
+### Step 8 — paired records and stores
+
+- `PairedHost.endpoints` is an extension in **`RDTransport`** (`Endpoint` lives there and `RDSecurity` cannot
+  import it). Callers that import both see no difference.
+- `KeychainPairedDeviceStore` in the login keychain **[V]** (`RD_KEYCHAIN_TESTS=1`); in the data-protection
+  Keychain **[A]**, like the identity. `load()` returns oldest pairing first and leaves out an item that does not
+  decode or whose account is not its own fingerprint (that device is then simply not paired).
+- `FilePairedHostStore`: `{"version": 1, "hosts": […]}`, written atomically with
+  `.completeFileProtectionUntilFirstUserAuthentication` and `isExcludedFromBackup` **[V on macOS]**. A corrupt
+  file throws (`PairedStoreError.corrupt`) and is never overwritten by `save`; a missing file is an empty list.
+- Store errors are `PairedStoreError` (`keychain(status:operation:)`, `file`, `corrupt`).

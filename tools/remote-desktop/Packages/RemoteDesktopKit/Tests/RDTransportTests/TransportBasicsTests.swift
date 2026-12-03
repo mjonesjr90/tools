@@ -1,4 +1,5 @@
 import Foundation
+import RDSecurity
 import Testing
 @testable import RDTransport
 
@@ -46,5 +47,17 @@ import Testing
         }
         task.cancel()
         await #expect(throws: CancellationError.self) { try await task.value }
+    }
+}
+
+@Suite struct PairedHostEndpointTests {
+    @Test func oneEndpointPerAddressInOrder() throws {
+        let host = PairedHost(
+            id: "agent-1", name: "Test Mac", addresses: ["100.101.102.103", "test-mac.example.ts.net"], port: 7400,
+            fingerprint: CertificateFingerprint(sha256OfDER: Data("agent".utf8)), pairedAt: Date())
+        #expect(
+            host.endpoints == [
+                Endpoint(host: "100.101.102.103", port: 7400), Endpoint(host: "test-mac.example.ts.net", port: 7400),
+            ])
     }
 }
