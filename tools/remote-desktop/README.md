@@ -3,7 +3,7 @@
 Control a MacBook Pro from an iPhone, iPhone Duo or iPad from anywhere, over [Tailscale](https://tailscale.com).
 On iPhone Duo, partially folding it like a laptop turns the bottom half into a keyboard and trackpad.
 
-**Status:** M0 (scaffolding) done. See [docs/PLAN.md](docs/PLAN.md) for the full plan, architecture, and milestones.
+**Status:** M1 (pixels on the phone) done: the Mac's screen streams to the iPhone over Tailscale. No input or authentication yet. See [docs/PLAN.md](docs/PLAN.md) for the full plan, architecture, and milestones.
 
 ## Layout
 
@@ -35,3 +35,21 @@ swift test --package-path Packages/RemoteDesktopKit # shared logic, no simulator
 
 Both apps sign automatically with team `DS9LN4472U`. Bundle IDs: `com.malcomjones.remotedesktop` (iOS) and
 `com.malcomjones.remotedesktop.agent` (Mac agent, not sandboxed, hardened runtime).
+
+## Running M1
+
+1. Build the **MacAgent** scheme and copy the app to `~/Applications/MacAgent.app` (a stable location so macOS
+   keeps its permission).
+2. System Settings › Privacy & Security › Screen & System Audio Recording: click **+**, add
+   `~/Applications/MacAgent.app`, and switch it on. macOS may not list the agent by itself.
+3. Open the agent and turn on **Listening** in its menu-bar menu. If the macOS firewall asks, allow incoming
+   connections.
+4. Run the **RemoteDesktop** scheme on the iPhone, enter the Mac's Tailscale address (the agent's menu lists it),
+   and tap **Connect**.
+
+> M1 has **no authentication** and listens on every interface while Listening is on. Leave it off on untrusted
+> networks until M3 (pairing).
+
+Debug launch arguments for the agent: `-rd.listenAtLaunch YES` (start listening) and `-rd.selfTest YES` (stream to
+itself for 5 s and write `~/Library/Application Support/RemoteDesktopAgent/selftest.log`). The iOS app accepts
+`-rd.host <address>` to prefill the host.

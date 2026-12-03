@@ -668,3 +668,17 @@ iPhone Duo → MacBook Pro over Tailscale (`100.94.237.0:7300`), real devices. H
 Wi-Fi. Turning Wi-Fi off mid-session moved the phone to cellular and **the QUIC connection survived the switch**
 (connection migration through the Tailscale tunnel), so the TCP + UDP fallback is not needed. A fresh connect that
 starts on cellular was not tried separately. Proceed with video (steps 10–18).
+
+## 13. M1 acceptance (2026-12-02): DONE
+
+iPhone Duo → MacBook Pro over Tailscale on real hardware: **2034×1326, 60 fps, H.264**, capture-to-display
+latency **20–60 ms**, RTT **15–40 ms**. Wi-Fi → cellular switch, background/foreground and rotation all worked.
+Mac-only checks: self-test ~55 fps at 1838×1200 with ~10 ms capture-to-receive; iOS Simulator over loopback
+60 fps with ~7 ms latency.
+
+Known follow-ups (not blocking M1):
+- When the agent can't start video (e.g. no Screen Recording permission) the client waits in `startingVideo`
+  forever; it should get a `videoFailed`-style control message and show an error.
+- RTT reads high (~250 ms) for the first second or two of a session while capture and the encoder start.
+- Step 19 (`DatagramPacketizer`) is deferred to M8 / the fallback, as planned.
+- Screen Recording had to be added by hand with **+** in System Settings; the agent was not listed automatically.
