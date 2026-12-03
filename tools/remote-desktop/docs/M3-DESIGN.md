@@ -922,3 +922,20 @@ Recorded as the steps land. **[V]** here means run in `swift test` on this Mac (
   `.afterFirstUnlockThisDeviceOnly`.
 - `IdentitySelfTest.run(_ identity: DeviceIdentity, timeout:)` takes the `DeviceIdentity` (it reports the
   protection) and returns `Report { protection, fingerprint, passed, handshakeMilliseconds, failure, summary }`.
+
+### Step 5 — Tailscale addresses, listener supervisor
+
+- As designed, plus `ListenerSupervisor.state` (the current value) and `ListenerSupervisor.refusedHandshakes`
+  (all listeners' refusals merged), which §5.2 did not list.
+- `.listening(addresses:port:)` reports the port actually bound (it matters only when asking for port 0). If one
+  address binds and another does not (the IPv6 one, say), the state is `.listening` with the ones that did.
+  `.failed` means none could bind; it is retried on every poll and `refresh()`.
+- A listener that ends by itself is dropped and rebound in the same pass.
+- `stop()` stops accepting only. Closing the sessions already handed out is the caller's job (§5.2's
+  "sessions closed" row is `AgentController`'s).
+- `TailscaleAddress.isTailscale` refuses anything that is not a plain literal, including a scoped address
+  (`fd7a:…%utun4`).
+- **Not done here:** choosing between several `utun` interfaces that carry a CGNAT address by asking
+  `tailscale status` (§5.1). The supervisor listens on what its `addresses` closure returns; the app can filter
+  with `TailscaleCLI().status()?.addresses` (step 11) inside that closure's source.
+- Real QUIC bound through the supervisor to `127.0.0.1` **[V]**; a real Tailscale address is go/no-go B.
