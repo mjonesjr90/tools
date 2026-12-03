@@ -11,6 +11,7 @@
 		CAD9203CB64EF17C43D34620 /* RDTransport */ = {isa = PBXBuildFile; productRef = A3D0F17624FA74E1FAD54679 /* RDTransport */; };
 		68E4864BAC0C0FB26E04AA10 /* RDSecurity */ = {isa = PBXBuildFile; productRef = 02A5F7A7BBE2D274348F4049 /* RDSecurity */; };
 		370F2DF927C47B4CCC0730FD /* RDMedia */ = {isa = PBXBuildFile; productRef = A8EE8B1914A7D99520B835F9 /* RDMedia */; };
+		5192B3C0BDCE3B8E311CBE74 /* RDSession */ = {isa = PBXBuildFile; productRef = 73C7F622013E3230CBA1758F /* RDSession */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -34,6 +35,7 @@
 				CAD9203CB64EF17C43D34620 /* RDTransport */,
 				68E4864BAC0C0FB26E04AA10 /* RDSecurity */,
 				370F2DF927C47B4CCC0730FD /* RDMedia */,
+				5192B3C0BDCE3B8E311CBE74 /* RDSession */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -80,6 +82,7 @@
 				A3D0F17624FA74E1FAD54679 /* RDTransport */,
 				02A5F7A7BBE2D274348F4049 /* RDSecurity */,
 				A8EE8B1914A7D99520B835F9 /* RDMedia */,
+				73C7F622013E3230CBA1758F /* RDSession */,
 			);
 			productName = RemoteDesktop;
 			productReference = 96F0B68D402BE004768F9F15 /* RemoteDesktop.app */;
@@ -295,6 +298,11 @@
 			isa = XCSwiftPackageProductDependency;
 			package = 226080722FF23ED0F94D2C03 /* XCLocalSwiftPackageReference "../../Packages/RemoteDesktopKit" */;
 			productName = RDMedia;
+		};
+		73C7F622013E3230CBA1758F /* RDSession */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 226080722FF23ED0F94D2C03 /* XCLocalSwiftPackageReference "../../Packages/RemoteDesktopKit" */;
+			productName = RDSession;
 		};
 /* End XCSwiftPackageProductDependency section */
 	};

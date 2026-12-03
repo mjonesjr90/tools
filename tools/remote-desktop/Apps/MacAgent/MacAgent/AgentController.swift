@@ -1,0 +1,110 @@
+import Foundation
+import RDProtocol
+import RDSecurity
+import RDSession
+import RDTransport
+
+/// Owns the QUIC listener and the single viewer session (M1-DESIGN §5.2).
+actor AgentController {
+    private let model: AgentModel
+    private var listener: (any TransportListener)?
+    private var acceptTask: Task<Void, Never>?
+    private var session: AgentSession?
+
+    init(model: AgentModel) {
+        self.model = model
+    }
+
+    func setListening(_ on: Bool) async {
+        if on { await start() } else { await stop() }
+    }
+
+    private func start() async {
+        guard listener == nil else { return }
+        await update { $0.listening = .starting }
+        do {
+            let p12 = try await DevIdentityStore().loadOrCreate()
+            let identity = try TLSIdentity.importPKCS12(p12, passphrase: DevIdentityStore.passphrase)
+            let transport = QUICTransport(tls: .insecure(identity: identity))
+            // M1 binds every interface; M3 switches this to `.address(tailscaleIP, port:)`.
+            let listener = try await transport.listen(on: .any(port: Endpoint.defaultPort))
+            self.listener = listener
+            let fingerprint = identity.certificateFingerprint.hex
+            await update {
+                $0.listening = .on(port: listener.port)
+                $0.fingerprint = fingerprint
+                $0.tailscaleAddresses = TailscaleAddresses.current()
+            }
+            acceptTask = Task { await self.accept(from: listener) }
+        } catch {
+            await update { $0.listening = .failed(String(describing: error)) }
+        }
+    }
+
+    private func stop() async {
+        acceptTask?.cancel()
+        acceptTask = nil
+        await listener?.stop()
+        listener = nil
+        await session?.stop(reason: "listening turned off")
+        session = nil
+        await update {
+            $0.listening = .off
+            $0.viewer = nil
+        }
+    }
+
+    private func accept(from listener: any TransportListener) async {
+        do {
+            for try await connection in listener.connections {
+                // Each session runs on its own so a second viewer gets a `busy` refusal instead of waiting.
+                Task { await self.serve(connection) }
+            }
+        } catch {
+            await update { $0.lastEvent = "Listener stopped: \(error)" }
+        }
+    }
+
+    private func serve(_ connection: any TransportConnection) async {
+        let busy = session != nil
+        let session = AgentSession(
+            connection: connection,
+            configuration: .init(
+                agentName: Host.current().localizedName ?? "Mac",
+                capabilities: Capabilities(maxVideoWidth: 3840, maxVideoHeight: 2160)),
+            source: nil,  // control channel only until steps 14 and 16
+            isBusy: { busy })
+        if !busy { self.session = session }
+
+        let events = Task {
+            for await event in session.events {
+                await self.handle(event, busy: busy)
+            }
+        }
+        _ = await session.run()
+        await events.value
+        if !busy, self.session === session {
+            self.session = nil
+            await update { $0.viewer = nil }
+        }
+    }
+
+    private func handle(_ event: AgentSession.Event, busy: Bool) async {
+        switch event {
+        case .established(let hello, let version) where !busy:
+            await update {
+                $0.viewer = "\(hello.deviceName) (\(hello.deviceModel))"
+                $0.lastEvent = "Viewer connected, protocol v\(version)"
+            }
+        case .ended(let reason):
+            await update { $0.lastEvent = busy ? "Refused a second viewer" : "Session ended: \(reason)" }
+        default:
+            break
+        }
+    }
+
+    private func update(_ change: @MainActor @Sendable (AgentModel) -> Void) async {
+        let model = self.model
+        await MainActor.run { change(model) }
+    }
+}
