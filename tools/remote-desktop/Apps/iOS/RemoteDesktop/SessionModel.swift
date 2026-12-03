@@ -1,5 +1,7 @@
+import AVFoundation
 import Foundation
 import Observation
+import RDMedia
 import RDProtocol
 import RDSession
 import RDTransport
@@ -13,12 +15,18 @@ final class SessionModel {
         case connecting
         case handshaking
         case connected(agentName: String, version: UInt16)
+        case streaming(agentName: String, VideoConfig)
         case ended(String)
     }
 
     private(set) var phase: Phase = .idle
     private(set) var roundTrip: RoundTrip?
     private(set) var endpoint: Endpoint?
+    private(set) var stats: ClientStats?
+
+    /// The layer the video is drawn into; `VideoDisplayView` hosts it.
+    let displayLayer = AVSampleBufferDisplayLayer()
+    @ObservationIgnored private lazy var sink = VideoDisplaySink(layer: displayLayer)
 
     private var session: ClientSession?
     private var runTask: Task<Void, Never>?
@@ -27,7 +35,7 @@ final class SessionModel {
 
     var isActive: Bool {
         switch phase {
-        case .connecting, .handshaking, .connected: true
+        case .connecting, .handshaking, .connected, .streaming: true
         case .idle, .ended: false
         }
     }
@@ -37,17 +45,21 @@ final class SessionModel {
         let endpoint = Endpoint(host: host.trimmingCharacters(in: .whitespaces), port: port)
         self.endpoint = endpoint
         roundTrip = nil
+        stats = nil
         phase = .connecting
+        sink.flush(removingImage: true)
 
         let device = UIDevice.current
         let hello = Hello(
             deviceName: device.name, deviceModel: device.model,
             appVersion: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0",
             capabilities: Capabilities(maxVideoWidth: 3840, maxVideoHeight: 2160, maxFps: fps))
-        // M1 step 9: control channel only. Video (`StartVideo(…, fps:)`) is requested from step 18.
+        // Ask for the screen's native pixel size, long side first: the Mac's display is landscape and the
+        // agent fits it inside this box.
+        let (maxWidth, maxHeight) = Self.nativeVideoBox()
         let session = ClientSession(
             transport: QUICTransport(tls: .insecure()), endpoint: endpoint,
-            configuration: .init(hello: hello, video: nil))
+            configuration: .init(hello: hello, video: StartVideo(maxWidth: maxWidth, maxHeight: maxHeight, fps: fps)))
         self.session = session
 
         runTask = Task { [weak self] in
@@ -56,8 +68,22 @@ final class SessionModel {
                     self?.handle(event)
                 }
             }
+            let display = Task { @MainActor [weak self] in
+                for await frame in session.frames {
+                    guard let self, self.session === session else { continue }
+                    switch self.sink.enqueue(frame) {
+                    case .displayed: await session.noteDisplayed(frame)
+                    case .needsKeyframe: await session.requestKeyframe(.decodeError)
+                    }
+                }
+            }
+            let stats = Task { @MainActor [weak self] in
+                for await stats in session.stats {
+                    self?.stats = stats
+                }
+            }
             let reason = await session.run()
-            await events.value
+            _ = await (events.value, display.value, stats.value)
             guard let self, self.session === session else { return }
             self.phase = .ended(Self.describe(reason))
             self.session = nil
@@ -91,13 +117,21 @@ final class SessionModel {
             phase = .connecting
         case .state(.handshaking):
             phase = .handshaking
-        case .state(.ready(let ack)), .state(.startingVideo(let ack)), .state(.streaming(let ack, _)):
+        case .state(.ready(let ack)), .state(.startingVideo(let ack)):
             phase = .connected(agentName: ack.agentName, version: ack.version)
+        case .state(.streaming(let ack, let config)):
+            phase = .streaming(agentName: ack.agentName, config)
         case .state(.ended(let reason)):
             phase = .ended(Self.describe(reason))
         case .state(.idle):
             break
         }
+    }
+
+    private static func nativeVideoBox() -> (Int, Int) {
+        let screen = UIApplication.shared.connectedScenes.compactMap { ($0 as? UIWindowScene)?.screen }.first
+        guard let size = screen?.nativeBounds.size, size.width > 0 else { return (1920, 1200) }
+        return (Int(max(size.width, size.height)), Int(min(size.width, size.height)))
     }
 
     private static func describe(_ reason: SessionEndReason) -> String {

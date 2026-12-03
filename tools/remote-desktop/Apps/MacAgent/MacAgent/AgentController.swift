@@ -1,4 +1,5 @@
 import Foundation
+import OSLog
 import RDProtocol
 import RDSecurity
 import RDSession
@@ -6,6 +7,7 @@ import RDTransport
 
 /// Owns the QUIC listener and the single viewer session (M1-DESIGN §5.2).
 actor AgentController {
+    private let log = Logger(subsystem: "com.malcomjones.remotedesktop.agent", category: "session")
     private let model: AgentModel
     private var listener: (any TransportListener)?
     private var acceptTask: Task<Void, Never>?
@@ -22,6 +24,10 @@ actor AgentController {
     private func start() async {
         guard listener == nil else { return }
         await update { $0.listening = .starting }
+        // Ask up front so the agent appears in System Settings › Screen Recording.
+        await MainActor.run {
+            if !ScreenRecordingPermission.isGranted { ScreenRecordingPermission.request() }
+        }
         do {
             let p12 = try await DevIdentityStore().loadOrCreate()
             let identity = try TLSIdentity.importPKCS12(p12, passphrase: DevIdentityStore.passphrase)
@@ -72,7 +78,7 @@ actor AgentController {
             configuration: .init(
                 agentName: Host.current().localizedName ?? "Mac",
                 capabilities: Capabilities(maxVideoWidth: 3840, maxVideoHeight: 2160)),
-            source: nil,  // control channel only until steps 14 and 16
+            source: busy ? nil : ScreenVideoSource(),
             isBusy: { busy })
         if !busy { self.session = session }
 
@@ -85,16 +91,31 @@ actor AgentController {
         await events.value
         if !busy, self.session === session {
             self.session = nil
-            await update { $0.viewer = nil }
+            await update {
+                $0.viewer = nil
+                $0.stats = nil
+            }
         }
     }
 
     private func handle(_ event: AgentSession.Event, busy: Bool) async {
+        log.notice("event busy=\(busy, privacy: .public): \(String(describing: event), privacy: .public)")
+        #if DEBUG
+        if LoopbackSelfTest.isRequested { SelfTestLog().write("agent \(event)") }
+        #endif
         switch event {
         case .established(let hello, let version) where !busy:
             await update {
                 $0.viewer = "\(hello.deviceName) (\(hello.deviceModel))"
                 $0.lastEvent = "Viewer connected, protocol v\(version)"
+            }
+        case .videoStarted(let config) where !busy:
+            await update { $0.lastEvent = "Streaming \(config.width)×\(config.height) at \(config.fps) fps" }
+        case .videoFailed(let message) where !busy:
+            await update { $0.lastEvent = "Video failed: \(message)" }
+        case .stats(let stats) where !busy:
+            await update {
+                $0.stats = String(format: "%.0f ms latency · %.0f ms RTT · %llu frames", stats.latencyMs, stats.rttMs, stats.framesDisplayed)
             }
         case .ended(let reason):
             await update { $0.lastEvent = busy ? "Refused a second viewer" : "Session ended: \(reason)" }

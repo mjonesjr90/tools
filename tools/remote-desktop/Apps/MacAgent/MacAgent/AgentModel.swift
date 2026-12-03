@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 import Observation
 
@@ -15,6 +16,9 @@ final class AgentModel {
     /// The connected viewer, e.g. "Malcom's iPhone (iPhone)".
     var viewer: String?
     var lastEvent: String?
+    /// The viewer's latest stats line while streaming.
+    var stats: String?
+    var screenRecordingGranted = CGPreflightScreenCaptureAccess()
     var fingerprint: String?
     /// Tailscale (100.64.0.0/10) addresses of this Mac, for typing into the phone.
     var tailscaleAddresses: [String] = TailscaleAddresses.current()

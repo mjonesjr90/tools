@@ -17,12 +17,24 @@ struct MacAgentApp: App {
         if UserDefaults.standard.bool(forKey: "rd.listenAtLaunch") {
             Task { await controller.setListening(true) }
         }
+        #if DEBUG
+        if LoopbackSelfTest.isRequested {
+            Task { await LoopbackSelfTest.run() }
+        }
+        #endif
     }
 
     var body: some Scene {
         MenuBarExtra("Remote Desktop", systemImage: menuSymbol) {
             AgentMenu(model: model, controller: controller)
         }
+        #if DEBUG
+        Window("Loopback Viewer", id: LoopbackViewer.windowID) {
+            LoopbackViewer()
+        }
+        // Debug only: `-rd.openLoopbackViewer YES` opens the viewer at launch and connects.
+        .defaultLaunchBehavior(LoopbackViewer.openAtLaunch ? .presented : .suppressed)
+        #endif
     }
 
     private var menuSymbol: String {
@@ -35,6 +47,7 @@ struct MacAgentApp: App {
 struct AgentMenu: View {
     let model: AgentModel
     let controller: AgentController
+    @Environment(\.openWindow) private var openWindow
 
     private var isListening: Binding<Bool> {
         Binding {
@@ -52,6 +65,13 @@ struct AgentMenu: View {
         if let lastEvent = model.lastEvent {
             Text(lastEvent)
         }
+        if let stats = model.stats {
+            Text(stats)
+        }
+        if !model.screenRecordingGranted {
+            Button("Grant Screen Recording…") { ScreenRecordingPermission.request() }
+            Button("Relaunch After Granting") { ScreenRecordingPermission.relaunch() }
+        }
         Toggle("Listening (no authentication until M3)", isOn: isListening)
         Divider()
         if model.tailscaleAddresses.isEmpty {
@@ -68,6 +88,13 @@ struct AgentMenu: View {
             Text("Certificate \(fingerprint.prefix(16))…")
         }
         Text("Protocol v\(protocolVersion)")
+        #if DEBUG
+        Divider()
+        Button("Open Loopback Viewer") {
+            NSApplication.shared.activate()
+            openWindow(id: LoopbackViewer.windowID)
+        }
+        #endif
         Divider()
         Button("Quit Remote Desktop Agent") {
             NSApplication.shared.terminate(nil)
