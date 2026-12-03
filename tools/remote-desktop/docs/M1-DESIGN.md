@@ -645,6 +645,23 @@ Steps 1–8 are implemented. Where the code differs from the sections above, the
 | §6.2 | The fixture identity is copied into the three test targets that need it. Root `.gitignore` has a narrow exception for `Tests/**/Fixtures/*.p12`. |
 
 
+### 11.1 Steps 10–15 (video in the package)
+
+Steps 10–15 are implemented. Again the code is right where it differs from the sections above.
+
+| Section | What changed |
+|---|---|
+| §4.2 | `H264Encoder` is a plain class, not `Sendable`: one owner (the capture pipeline) calls `encode(_:timestamp:forceKeyframe:onOutput:)`. The per-frame callback gets `.frame(EncodedFrame)`, `.dropped` or `.failed(error)` and runs on a VideoToolbox thread. `H264Encoder.isSupported` gates the hardware tests. Default bitrate is 0.07 bits per pixel per frame, clamped to 2–20 Mbit/s. |
+| §4.3 | The source leaves `streamID`, `epoch` and `frameID` at their defaults. **`AgentSession` stamps them when it sends**: frame IDs start at 0 for the session and stay contiguous across video restarts, so a capture the gate skipped never leaves a hole on the wire. The agent sends frames one after another (one stream each, a single `send` with FIN); a slow network therefore fills the gate and the source skips captures. Each `VideoSource.start` gets a fresh `FrameGate`. |
+| §4.4 | The receiver accepts at most 8 MiB per frame (`VideoFrameCoding.maxFrameSize`). A frame the agent cannot encode for the wire is skipped and the source is asked for a keyframe. |
+| §4.5 | `FrameReorderBuffer` defaults are more patient than first written: hold up to 30 frames, wait 500 ms, repeat a keyframe request every 1 s. A large keyframe is routinely overtaken by the small frames after it, and giving up early costs another keyframe. A keyframe at or after the expected ID resynchronises at once. While waiting for a keyframe, later frames are kept (bounded) in case they follow it. The client does not filter by epoch; ordering by frame ID is enough. |
+| §4.5 | `ClientSession.frames` holds at most 120 frames for a slow consumer (`frameBufferLimit`). When it is full, new frames are discarded and a keyframe is requested, instead of letting the queue grow. |
+| §4.5 | `VideoDisplaySink` is `@MainActor`, because `AVSampleBufferDisplayLayer.sampleBufferRenderer` is main-actor isolated in this SDK. `enqueue(_:)` returns `.displayed` or `.needsKeyframe`; the app forwards the latter as `session.requestKeyframe(.decodeError)`. The deprecated calls (`enqueue`, `flush`, `status`, `requiresFlushToResumeDecoding`) are in three private functions. They warn only when building for iOS 27; the macOS 26 build is clean. |
+| §4.6 | Latency is measured when the app calls `ClientSession.noteDisplayed(_:)` after enqueueing a frame, using the clock offset from ping/pong. |
+| §5.1 | `VideoSource.start(_:gate:)` returns a `VideoStream` struct (`config`, `frames`). `requestKeyframe(_:)` keeps its `RequestKeyframe` argument. `ClientSession.Event` is unchanged (apps switch over it exhaustively); video statistics come from the `stats` stream and the `videoStats` property instead of a new event case. `ClientSession.requestKeyframe(_:)` also withholds frames until the keyframe arrives and is rate limited. |
+| §3.2 | `InMemoryTransport.Options.streamDelay` announces a stream late, which is how the session tests produce reordering and gaps. |
+
+
 ## 12. Step 9 go/no-go result (2026-12-02): GO
 
 iPhone Duo → MacBook Pro over Tailscale (`100.94.237.0:7300`), real devices. Handshake and pings worked on
