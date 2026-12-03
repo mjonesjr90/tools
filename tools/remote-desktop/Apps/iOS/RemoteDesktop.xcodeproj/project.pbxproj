@@ -1,0 +1,300 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 77;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		680B752286D2EDD04F4BF1CC /* RDProtocol */ = {isa = PBXBuildFile; productRef = 855EA4F16F6F2B8F69B9DEC4 /* RDProtocol */; };
+		CAD9203CB64EF17C43D34620 /* RDTransport */ = {isa = PBXBuildFile; productRef = A3D0F17624FA74E1FAD54679 /* RDTransport */; };
+		68E4864BAC0C0FB26E04AA10 /* RDSecurity */ = {isa = PBXBuildFile; productRef = 02A5F7A7BBE2D274348F4049 /* RDSecurity */; };
+		370F2DF927C47B4CCC0730FD /* RDMedia */ = {isa = PBXBuildFile; productRef = A8EE8B1914A7D99520B835F9 /* RDMedia */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXFileReference section */
+		96F0B68D402BE004768F9F15 /* RemoteDesktop.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = RemoteDesktop.app; sourceTree = BUILT_PRODUCTS_DIR; };
+/* End PBXFileReference section */
+
+/* Begin PBXFileSystemSynchronizedRootGroup section */
+		0CBAA851D8E706862AB80E8D /* RemoteDesktop */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			path = RemoteDesktop;
+			sourceTree = "<group>";
+		};
+/* End PBXFileSystemSynchronizedRootGroup section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		6214944FDF73649E356850CE /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				680B752286D2EDD04F4BF1CC /* RDProtocol */,
+				CAD9203CB64EF17C43D34620 /* RDTransport */,
+				68E4864BAC0C0FB26E04AA10 /* RDSecurity */,
+				370F2DF927C47B4CCC0730FD /* RDMedia */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		7037BD428506CF55A9B0E467 = {
+			isa = PBXGroup;
+			children = (
+				0CBAA851D8E706862AB80E8D /* RemoteDesktop */,
+				6F765C949CD1D9E7D4194B27 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		6F765C949CD1D9E7D4194B27 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				96F0B68D402BE004768F9F15 /* RemoteDesktop.app */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		CFB143365D74ABD3C35FD34D /* RemoteDesktop */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 0C3A390470B5D49312799F04;
+			buildPhases = (
+				DBEA003E3E09BB171D8CA085 /* Sources */,
+				6214944FDF73649E356850CE /* Frameworks */,
+				A848F1808504376C791D3FA0 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			fileSystemSynchronizedGroups = (
+				0CBAA851D8E706862AB80E8D /* RemoteDesktop */,
+			);
+			name = RemoteDesktop;
+			packageProductDependencies = (
+				855EA4F16F6F2B8F69B9DEC4 /* RDProtocol */,
+				A3D0F17624FA74E1FAD54679 /* RDTransport */,
+				02A5F7A7BBE2D274348F4049 /* RDSecurity */,
+				A8EE8B1914A7D99520B835F9 /* RDMedia */,
+			);
+			productName = RemoteDesktop;
+			productReference = 96F0B68D402BE004768F9F15 /* RemoteDesktop.app */;
+			productType = "com.apple.product-type.application";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		4B5DABA466D4BE9B76BE4F80 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = 1;
+				LastSwiftUpdateCheck = 2720;
+				LastUpgradeCheck = 2720;
+				TargetAttributes = {
+					CFB143365D74ABD3C35FD34D = {
+						CreatedOnToolsVersion = 27.2;
+					};
+				};
+			};
+			buildConfigurationList = 7684D04B7798B2521976AE6B;
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				en,
+				Base,
+			);
+			mainGroup = 7037BD428506CF55A9B0E467;
+			minimizedProjectReferenceProxies = 1;
+			packageReferences = (
+				226080722FF23ED0F94D2C03 /* XCLocalSwiftPackageReference "../../Packages/RemoteDesktopKit" */,
+			);
+			preferredProjectObjectVersion = 77;
+			productRefGroup = 6F765C949CD1D9E7D4194B27 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				CFB143365D74ABD3C35FD34D /* RemoteDesktop */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		A848F1808504376C791D3FA0 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		DBEA003E3E09BB171D8CA085 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin XCBuildConfiguration section */
+		40DB2C5B1D2D18029D2ABB1A /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				DEVELOPMENT_TEAM = DS9LN4472U;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu17;
+				LOCALIZATION_PREFERS_STRING_CATALOGS = YES;
+				SWIFT_VERSION = 6.0;
+				SWIFT_STRICT_CONCURRENCY = complete;
+				SWIFT_UPCOMING_FEATURE_INFER_ISOLATED_CONFORMANCES = YES;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_TESTABILITY = YES;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				ONLY_ACTIVE_ARCH = YES;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "DEBUG $(inherited)";
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+				SDKROOT = iphoneos;
+				IPHONEOS_DEPLOYMENT_TARGET = 27.0;
+			};
+			name = Debug;
+		};
+		170B316149193C1579EC2CD9 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				DEVELOPMENT_TEAM = DS9LN4472U;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu17;
+				LOCALIZATION_PREFERS_STRING_CATALOGS = YES;
+				SWIFT_VERSION = 6.0;
+				SWIFT_STRICT_CONCURRENCY = complete;
+				SWIFT_UPCOMING_FEATURE_INFER_ISOLATED_CONFORMANCES = YES;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				ENABLE_NS_ASSERTIONS = NO;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				VALIDATE_PRODUCT = YES;
+				MTL_ENABLE_DEBUG_INFO = NO;
+				SDKROOT = iphoneos;
+				IPHONEOS_DEPLOYMENT_TARGET = 27.0;
+			};
+			name = Release;
+		};
+		F94CEE49139DE3DCF9EE83B2 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				MARKETING_VERSION = 0.1;
+				DEVELOPMENT_TEAM = DS9LN4472U;
+				GENERATE_INFOPLIST_FILE = YES;
+				PRODUCT_BUNDLE_IDENTIFIER = com.malcomjones.remotedesktop;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				ENABLE_PREVIEWS = YES;
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				SUPPORTS_MACCATALYST = NO;
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				INFOPLIST_KEY_CFBundleDisplayName = "Remote Desktop";
+				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
+				INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = YES;
+				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
+				INFOPLIST_KEY_UISupportedInterfaceOrientations = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight UIInterfaceOrientationPortraitUpsideDown";
+				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks";
+			};
+			name = Debug;
+		};
+		7EF82EB8B5D51819C056345F /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				MARKETING_VERSION = 0.1;
+				DEVELOPMENT_TEAM = DS9LN4472U;
+				GENERATE_INFOPLIST_FILE = YES;
+				PRODUCT_BUNDLE_IDENTIFIER = com.malcomjones.remotedesktop;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				ENABLE_PREVIEWS = YES;
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				SUPPORTS_MACCATALYST = NO;
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				INFOPLIST_KEY_CFBundleDisplayName = "Remote Desktop";
+				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
+				INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = YES;
+				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
+				INFOPLIST_KEY_UISupportedInterfaceOrientations = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight UIInterfaceOrientationPortraitUpsideDown";
+				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks";
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		7684D04B7798B2521976AE6B = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				40DB2C5B1D2D18029D2ABB1A /* Debug */,
+				170B316149193C1579EC2CD9 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		0C3A390470B5D49312799F04 = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				F94CEE49139DE3DCF9EE83B2 /* Debug */,
+				7EF82EB8B5D51819C056345F /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+/* End XCConfigurationList section */
+
+/* Begin XCLocalSwiftPackageReference section */
+		226080722FF23ED0F94D2C03 /* XCLocalSwiftPackageReference "../../Packages/RemoteDesktopKit" */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = ../../Packages/RemoteDesktopKit;
+		};
+/* End XCLocalSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		855EA4F16F6F2B8F69B9DEC4 /* RDProtocol */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 226080722FF23ED0F94D2C03 /* XCLocalSwiftPackageReference "../../Packages/RemoteDesktopKit" */;
+			productName = RDProtocol;
+		};
+		A3D0F17624FA74E1FAD54679 /* RDTransport */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 226080722FF23ED0F94D2C03 /* XCLocalSwiftPackageReference "../../Packages/RemoteDesktopKit" */;
+			productName = RDTransport;
+		};
+		02A5F7A7BBE2D274348F4049 /* RDSecurity */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 226080722FF23ED0F94D2C03 /* XCLocalSwiftPackageReference "../../Packages/RemoteDesktopKit" */;
+			productName = RDSecurity;
+		};
+		A8EE8B1914A7D99520B835F9 /* RDMedia */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 226080722FF23ED0F94D2C03 /* XCLocalSwiftPackageReference "../../Packages/RemoteDesktopKit" */;
+			productName = RDMedia;
+		};
+/* End XCSwiftPackageProductDependency section */
+	};
+	rootObject = 4B5DABA466D4BE9B76BE4F80 /* Project object */;
+}
