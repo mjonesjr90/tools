@@ -11,7 +11,7 @@ import ScreenCaptureKit
 /// All mutable state, including the non-Sendable encoder, lives on `queue`, which is also the
 /// ScreenCaptureKit sample-handler queue, so frames are encoded in capture order without hops.
 final class ScreenVideoSource: NSObject, VideoSource, @unchecked Sendable {
-    enum Failure: Error, CustomStringConvertible {
+    enum Failure: VideoFailureConvertible, CustomStringConvertible {
         case permissionDenied
         case displayNotFound(UInt32)
 
@@ -19,6 +19,14 @@ final class ScreenVideoSource: NSObject, VideoSource, @unchecked Sendable {
             switch self {
             case .permissionDenied: "Screen Recording permission is not granted"
             case .displayNotFound(let id): "Display \(id) not found"
+            }
+        }
+
+        /// Sent to the client as `videoFailed` (M2-DESIGN §7.1).
+        var videoFailure: VideoFailed {
+            switch self {
+            case .permissionDenied: VideoFailed(code: .permissionDenied, message: description)
+            case .displayNotFound: VideoFailed(code: .displayNotFound, message: description)
             }
         }
     }

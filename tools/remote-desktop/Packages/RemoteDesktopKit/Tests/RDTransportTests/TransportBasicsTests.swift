@@ -30,11 +30,12 @@ import Testing
             try await withTimeout(.milliseconds(50)) {
                 // Deliberately not cancellable.
                 await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-                    DispatchQueue.global().asyncAfter(deadline: .now() + 2) { continuation.resume() }
+                    DispatchQueue.global().asyncAfter(deadline: .now() + 10) { continuation.resume() }
                 }
             }
         }
-        #expect(clock.now - start < .seconds(1))
+        // Far less than the 10 s the operation takes, with room for a slow CI runner.
+        #expect(clock.now - start < .seconds(5) * ciSlack)
     }
 
     @Test func timeoutPropagatesErrorsAndCancellation() async {

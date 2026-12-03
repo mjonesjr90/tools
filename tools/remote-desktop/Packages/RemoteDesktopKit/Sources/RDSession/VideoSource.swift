@@ -37,6 +37,12 @@ public protocol VideoSource: Sendable {
     func stop() async
 }
 
+/// An error from `VideoSource.start` that knows which `VideoFailed` code describes it. Errors that
+/// don't conform are reported to the viewer as `.other` with their description.
+public protocol VideoFailureConvertible: Error {
+    var videoFailure: VideoFailed { get }
+}
+
 /// Why a session is over.
 public enum SessionEndReason: Sendable, Equatable {
     /// `stop()` was called on this side.

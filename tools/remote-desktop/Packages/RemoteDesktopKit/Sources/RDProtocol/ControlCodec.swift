@@ -68,6 +68,8 @@ private struct Envelope: Codable {
         case "ping": message = .ping(try body(Ping.self))
         case "pong": message = .pong(try body(Pong.self))
         case "bye": message = .bye(try body(Bye.self))
+        case "inputStatus": message = .inputStatus(try body(InputStatus.self))
+        case "videoFailed": message = .videoFailed(try body(VideoFailed.self))
         default: message = .unknown(type: type)
         }
     }
@@ -89,6 +91,8 @@ private struct Envelope: Codable {
         case .ping(let body): try put("ping", body)
         case .pong(let body): try put("pong", body)
         case .bye(let body): try put("bye", body)
+        case .inputStatus(let body): try put("inputStatus", body)
+        case .videoFailed(let body): try put("videoFailed", body)
         case .unknown(let type):
             throw EncodingError.invalidValue(
                 type, .init(codingPath: [], debugDescription: "unknown control messages are decode-only"))

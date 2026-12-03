@@ -120,6 +120,44 @@ private let agentConfig = AgentHandshake.Configuration(
         check(&client)
     }
 
+    @Test func videoFailedReturnsToReadyAndAllowsARetry() {
+        let failure = VideoFailed(code: .permissionDenied, message: "Screen Recording is off")
+        var client = ClientHandshake()
+        _ = client.start(hello: Samples.hello, request: Samples.start)
+        _ = client.receive(.helloAck(Samples.ack))
+        #expect(client.isWaiting)
+        #expect(client.receive(.videoFailed(failure)) == [.videoFailed(failure)])
+        #expect(client.state == .ready(Samples.ack))
+        #expect(!client.isWaiting)
+        #expect(client.timedOut() == [])
+
+        #expect(client.requestVideo(Samples.start) == [.send(.startVideo(Samples.start))])
+        #expect(client.state == .awaitingConfig(Samples.ack))
+        #expect(client.receive(.videoConfig(Samples.config)) == [.configured(Samples.config)])
+
+        // A failed reconfiguration while streaming also drops back to ready; a repeat changes nothing.
+        _ = client.requestVideo(Samples.start)
+        #expect(client.receive(.videoFailed(failure)) == [.videoFailed(failure)])
+        #expect(client.state == .ready(Samples.ack))
+        #expect(client.receive(.videoFailed(failure)) == [.videoFailed(failure)])
+        #expect(client.state == .ready(Samples.ack))
+    }
+
+    @Test func videoFailedBeforeTheAckIsAProtocolError() {
+        var client = ClientHandshake()
+        _ = client.start(hello: Samples.hello)
+        #expect(client.receive(.videoFailed(VideoFailed(code: .other))).count == 1)
+        #expect(client.state == .failed(.protocolError))
+    }
+
+    @Test func inputStatusIsNotPartOfTheHandshake() {
+        var client = ClientHandshake()
+        #expect(client.receive(.inputStatus(InputStatus(enabled: true))) == [])
+        _ = client.start(hello: Samples.hello, request: Samples.start)
+        #expect(client.receive(.inputStatus(InputStatus(enabled: false, reason: .disabled))) == [])
+        #expect(client.state == .awaitingAck)
+    }
+
     @Test func timeoutOnlyMattersWhileWaiting() {
         var client = ClientHandshake()
         #expect(client.timedOut() == [])
@@ -221,8 +259,23 @@ private let agentConfig = AgentHandshake.Configuration(
         smaller.maxWidth = 1280
         #expect(agent.receive(.startVideo(smaller)) == [.startVideo(smaller)])
         #expect(agent.state == .startingVideo(version: 1))
-        #expect(agent.videoFailed() == [])
+        let failure = VideoFailed(code: .permissionDenied, message: "no")
+        #expect(agent.videoFailed(failure) == [.send(.videoFailed(failure))])
         #expect(agent.state == .ready(version: 1))
+        // Only a start in progress can fail.
+        #expect(agent.videoFailed(failure) == [])
+        // The client may ask again.
+        #expect(agent.receive(.startVideo(smaller)) == [.startVideo(smaller)])
+        #expect(agent.videoStarted(Samples.config) == [.send(.videoConfig(Samples.config))])
+    }
+
+    @Test func agentOnlyMessagesFromTheClientAreProtocolErrors() {
+        for message in [ControlMessage.inputStatus(InputStatus(enabled: true)), .videoFailed(VideoFailed(code: .other))] {
+            var agent = AgentHandshake(configuration: agentConfig)
+            _ = agent.receive(.hello(Samples.hello))
+            #expect(agent.receive(message).count == 2)
+            #expect(agent.state == .failed(.protocolError))
+        }
     }
 
     @Test func housekeepingAndUnknownMessagesAreIgnoredInEveryState() {

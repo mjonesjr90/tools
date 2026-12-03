@@ -23,10 +23,16 @@ public struct QUICTransport: Transport {
         guard let port = NWEndpoint.Port(rawValue: endpoint.port) else {
             throw TransportError.connectFailed("invalid port \(endpoint.port)")
         }
-        let quic = makeProtocol(isListener: false)
+        // Set when our verifier says no. A refusal ends the attempt at once: on macOS 27 the connection then
+        // fails with a TLS error by itself, but on macOS 26 it can sit in `.preparing` until the connect timeout.
+        let refused = Mutex(false)
+        let (states, continuation) = AsyncStream<NetworkConnection<QUIC>.State>.makeStream()
+        let quic = makeProtocol(isListener: false) {
+            refused.withLock { $0 = true }
+            continuation.finish()
+        }
         let connection = NetworkConnection(to: .hostPort(host: NWEndpoint.Host(endpoint.host), port: port)) { quic }
 
-        let (states, continuation) = AsyncStream<NetworkConnection<QUIC>.State>.makeStream()
         connection.onStateUpdate { _, state in continuation.yield(state) }
         _ = connection.start()
 
@@ -58,6 +64,7 @@ public struct QUICTransport: Transport {
             }
         } catch {
             continuation.finish()
+            if refused.withLock({ $0 }) { throw TransportError.connectFailed("the peer's certificate was refused") }
             throw error
         }
         continuation.finish()
@@ -93,7 +100,8 @@ public struct QUICTransport: Transport {
 
     // MARK: Protocol stack
 
-    private func makeProtocol(isListener: Bool) -> QUIC {
+    /// - Parameter onRefusal: Called when the verifier refuses the peer's certificate.
+    private func makeProtocol(isListener: Bool, onRefusal: @escaping @Sendable () -> Void = {}) -> QUIC {
         var quic = QUIC(alpn: options.alpn)
             .maxUDPPayloadSize(options.maxUDPPayloadSize)
             .maxDatagramFrameSize(options.maxDatagramFrameSize)
@@ -113,7 +121,9 @@ public struct QUICTransport: Transport {
         if !isListener || tls.requireClientCertificate {
             let verifier = tls.verifier
             quic = quic.tls.certificateValidator { _, trust in
-                await verifier.verify(certificateChain: certificateChainDER(of: trust))
+                let trusted = await verifier.verify(certificateChain: certificateChainDER(of: trust))
+                if !trusted { onRefusal() }
+                return trusted
             }
         }
         if isListener && tls.requireClientCertificate {

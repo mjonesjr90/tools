@@ -1,4 +1,5 @@
 import Foundation
+import RDInput
 import RDMedia
 import RDProtocol
 import RDSecurity
@@ -13,10 +14,18 @@ enum Samples {
     static let start = StartVideo(maxWidth: 1920, maxHeight: 1200, fps: 30)
     static let config = VideoConfig(width: 1920, height: 1200, fps: 30, bitrate: 8_000_000, displayID: 1)
 
-    static func agent(handshakeTimeout: Duration = .seconds(5)) -> AgentSession.Configuration {
+    /// A viewer that speaks the input stream.
+    static let inputHello = Hello(
+        deviceName: "Test iPhone", deviceModel: "iPhone18,1", appVersion: "0.1",
+        capabilities: Capabilities(maxVideoWidth: 2868, maxVideoHeight: 1320, maxFps: 60, features: ["datagrams", "input"]))
+
+    static func agent(
+        handshakeTimeout: Duration = .seconds(5), inputWatchdogTimeout: Duration = .seconds(3)
+    ) -> AgentSession.Configuration {
         AgentSession.Configuration(
             agentName: "Test Mac", capabilities: capabilities, sessionID: "s-1", handshakeTimeout: handshakeTimeout,
-            rejectGrace: .milliseconds(200))
+            rejectGrace: .milliseconds(200), inputWatchdogTimeout: inputWatchdogTimeout,
+            inputStatusPollInterval: .milliseconds(20))
     }
 
     static func client(
@@ -39,7 +48,7 @@ enum Fixture {
 
 /// Bounds every wait so a broken test fails with `timedOut` instead of hanging the run.
 func within<T: Sendable>(
-    _ duration: Duration = .seconds(10), _ operation: @escaping @Sendable () async throws -> T
+    _ duration: Duration = .seconds(10) * ciSlack, _ operation: @escaping @Sendable () async throws -> T
 ) async throws -> T {
     try await withTimeout(duration, operation)
 }
@@ -65,19 +74,25 @@ actor FakeVideoSource: VideoSource {
     /// The most frames ever inside the current gate at once, sampled at each emit.
     private(set) var peakInFlight = 0
     private let failStart: Bool
+    private let startDelay: Duration?
     private let (keyframeSignal, keyframeContinuation) = AsyncStream<RequestKeyframe>.makeStream()
     private var frameContinuation: AsyncStream<EncodedFrame>.Continuation?
 
-    struct StartFailed: Error {}
+    struct StartFailed: Error, VideoFailureConvertible {
+        var videoFailure: VideoFailed { VideoFailed(code: .permissionDenied, message: "Screen Recording is off") }
+    }
 
-    init(failStart: Bool = false) {
+    /// - Parameter startDelay: How long `start` takes, like a real capture start-up.
+    init(failStart: Bool = false, startDelay: Duration? = nil) {
         self.failStart = failStart
+        self.startDelay = startDelay
     }
 
     nonisolated var keyframes: AsyncStream<RequestKeyframe> { keyframeSignal }
 
     func start(_ request: StartVideo, gate: FrameGate) async throws -> VideoStream {
         startRequests.append(request)
+        if let startDelay { try? await Task.sleep(for: startDelay) }
         if failStart { throw StartFailed() }
         frameContinuation?.finish()
         let (frames, continuation) = AsyncStream<EncodedFrame>.makeStream()
@@ -150,12 +165,14 @@ struct Harness: Sendable {
 
     static func start(
         listenOn transport: any Transport, configuration: AgentSession.Configuration = Samples.agent(),
-        source: (any VideoSource)? = nil, busy: Bool = false
+        source: (any VideoSource)? = nil, inputSink: (any InputSink)? = nil, busy: Bool = false
     ) async throws -> Harness {
         let listener = try await transport.listen(on: .loopback(port: 0))
         let agent = Task {
             for try await connection in listener.connections {
-                return AgentSession(connection: connection, configuration: configuration, source: source, isBusy: { busy })
+                return AgentSession(
+                    connection: connection, configuration: configuration, source: source, inputSink: inputSink,
+                    isBusy: { busy })
             }
             throw TransportError.connectionClosed
         }
@@ -165,3 +182,37 @@ struct Harness: Sendable {
             agentResult: agentResult)
     }
 }
+
+/// Polls until `condition` holds, failing the test (by timing out) if it never does.
+func eventually(_ condition: @escaping @Sendable () async -> Bool) async throws {
+    try await within {
+        while !(await condition()) {
+            try await Task.sleep(for: .milliseconds(2))
+        }
+    }
+}
+
+/// Collects a client session's events so a test can wait for, and look back at, any of them.
+final class EventLog: Sendable {
+    private let events = Mutex<[ClientSession.Event]>([])
+
+    func append(_ event: ClientSession.Event) { events.withLock { $0.append(event) } }
+
+    var all: [ClientSession.Event] { events.withLock { $0 } }
+
+    var inputStatuses: [InputStatus] {
+        all.compactMap { if case .inputStatus(let status) = $0 { status } else { nil } }
+    }
+
+    var cursors: [CursorReport] {
+        all.compactMap { if case .cursor(let report) = $0 { report } else { nil } }
+    }
+
+    var isStreaming: Bool {
+        all.contains { if case .state(.streaming) = $0 { true } else { false } }
+    }
+}
+
+/// Upper bounds on wall-clock time stretch on CI (`CI` is set by GitHub Actions): shared runners stall for seconds
+/// at a time while the parallel tests run, which says nothing about the code under test.
+let ciSlack = ProcessInfo.processInfo.environment["CI"] == nil ? 1 : 5
