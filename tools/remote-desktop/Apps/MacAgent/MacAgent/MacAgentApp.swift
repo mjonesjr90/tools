@@ -2,7 +2,7 @@ import RDProtocol
 import RDTransport
 import SwiftUI
 
-/// Menu-bar-only agent (`LSUIElement`). Capture and encode arrive with M1 steps 16–17, input in M2.
+/// Menu-bar-only agent (`LSUIElement`). Streams the screen (M1) and injects input (M2).
 @main
 struct MacAgentApp: App {
     @State private var model: AgentModel
@@ -49,6 +49,12 @@ struct AgentMenu: View {
     let controller: AgentController
     @Environment(\.openWindow) private var openWindow
 
+    private var controlLine: String {
+        if !model.allowControl { return "View only (control switched off)" }
+        if !model.accessibilityGranted { return "View only (Accessibility not granted)" }
+        return model.secureInput ? "Control on · secure input active" : "Control on"
+    }
+
     private var isListening: Binding<Bool> {
         Binding {
             switch model.listening {
@@ -60,19 +66,46 @@ struct AgentMenu: View {
         }
     }
 
+    private var allowControl: Binding<Bool> {
+        Binding { model.allowControl } set: { on in
+            model.allowControl = on
+            Task { await controller.refreshInputStatus() }
+        }
+    }
+
     var body: some View {
         Text(model.statusLine)
+        if model.viewer != nil {
+            Text(controlLine)
+        }
         if let lastEvent = model.lastEvent {
             Text(lastEvent)
         }
         if let stats = model.stats {
             Text(stats)
         }
-        if !model.screenRecordingGranted {
-            Button("Grant Screen Recording…") { ScreenRecordingPermission.request() }
-            Button("Relaunch After Granting") { ScreenRecordingPermission.relaunch() }
-        }
         Toggle("Listening (no authentication until M3)", isOn: isListening)
+        Toggle("Allow Control", isOn: allowControl)
+        Divider()
+        Section("Permissions") {
+            if model.screenRecordingGranted {
+                Text("✓ Screen Recording")
+            } else {
+                Button("Grant Screen Recording…") { ScreenRecordingPermission.request() }
+                Button("Relaunch After Granting Screen Recording") { ScreenRecordingPermission.relaunch() }
+            }
+            if model.accessibilityGranted {
+                Text("✓ Accessibility (control)")
+            } else {
+                Button("Grant Accessibility…") {
+                    AccessibilityPermission.request()
+                    Task { await controller.refreshInputStatus() }
+                }
+            }
+            if !model.screenRecordingGranted || !model.accessibilityGranted {
+                Button("Show Agent in Finder") { AccessibilityPermission.revealApp() }
+            }
+        }
         Divider()
         if model.tailscaleAddresses.isEmpty {
             Text("No Tailscale address found")

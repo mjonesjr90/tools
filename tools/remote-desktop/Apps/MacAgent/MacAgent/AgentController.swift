@@ -1,3 +1,5 @@
+import Carbon.HIToolbox
+import CoreGraphics
 import Foundation
 import OSLog
 import RDProtocol
@@ -12,6 +14,7 @@ actor AgentController {
     private var listener: (any TransportListener)?
     private var acceptTask: Task<Void, Never>?
     private var session: AgentSession?
+    private var statusTask: Task<Void, Never>?
 
     init(model: AgentModel) {
         self.model = model
@@ -42,6 +45,12 @@ actor AgentController {
                 $0.tailscaleAddresses = TailscaleAddresses.current()
             }
             acceptTask = Task { await self.accept(from: listener) }
+            statusTask = Task {
+                while !Task.isCancelled {
+                    await self.refreshInputStatus()
+                    try? await Task.sleep(for: .seconds(1))
+                }
+            }
         } catch {
             await update { $0.listening = .failed(String(describing: error)) }
         }
@@ -50,6 +59,8 @@ actor AgentController {
     private func stop() async {
         acceptTask?.cancel()
         acceptTask = nil
+        statusTask?.cancel()
+        statusTask = nil
         await listener?.stop()
         listener = nil
         await session?.stop(reason: "listening turned off")
@@ -122,6 +133,28 @@ actor AgentController {
         default:
             break
         }
+    }
+
+    /// Re-reads the permission, "Allow control", secure input and lock state (1 Hz while listening, and right
+    /// after the menu changes something) and passes changes on to the session (M2-DESIGN §3.6–3.7).
+    func refreshInputStatus() async {
+        let secureInput = IsSecureEventInputEnabled()
+        let locked = Self.isScreenLocked()
+        let model = self.model
+        await MainActor.run {
+            let granted = AccessibilityPermission.isGranted
+            if model.accessibilityGranted != granted { model.accessibilityGranted = granted }
+            if model.secureInput != secureInput { model.secureInput = secureInput }
+            if model.screenLocked != locked { model.screenLocked = locked }
+            let screen = ScreenRecordingPermission.isGranted
+            if model.screenRecordingGranted != screen { model.screenRecordingGranted = screen }
+        }
+    }
+
+    /// `CGSSessionScreenIsLocked` is undocumented (M2-DESIGN §3.7); absent means unlocked.
+    private static func isScreenLocked() -> Bool {
+        guard let dict = CGSessionCopyCurrentDictionary() as? [String: Any] else { return false }
+        return (dict["CGSSessionScreenIsLocked"] as? Bool) ?? false
     }
 
     private func update(_ change: @MainActor @Sendable (AgentModel) -> Void) async {

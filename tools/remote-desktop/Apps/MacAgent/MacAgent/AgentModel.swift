@@ -19,6 +19,16 @@ final class AgentModel {
     /// The viewer's latest stats line while streaming.
     var stats: String?
     var screenRecordingGranted = CGPreflightScreenCaptureAccess()
+    /// Accessibility (posting input events). Polled at 1 Hz by `AgentController` while listening.
+    var accessibilityGranted = AccessibilityPermission.isGranted
+    /// "Allow control" in the menu; off makes sessions view-only. Persisted in `rd.allowControl` (default on).
+    var allowControl: Bool = UserDefaults.standard.object(forKey: "rd.allowControl") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(allowControl, forKey: "rd.allowControl") }
+    }
+    /// A password field has focus on the Mac (`IsSecureEventInputEnabled`).
+    var secureInput = false
+    /// The Mac's screen is locked.
+    var screenLocked = false
     var fingerprint: String?
     /// Tailscale (100.64.0.0/10) addresses of this Mac, for typing into the phone.
     var tailscaleAddresses: [String] = TailscaleAddresses.current()
