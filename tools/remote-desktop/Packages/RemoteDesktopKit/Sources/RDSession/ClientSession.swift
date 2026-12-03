@@ -37,6 +37,9 @@ public actor ClientSession {
         /// hello, is taken as the agent refusing this device's certificate (`.notPaired`). The
         /// transport cannot tell a refusal from any other close, so timing has to.
         public var refusalWindow: Duration
+        /// Send `startVideo` right behind `hello` instead of waiting for the ack (M4): one round
+        /// trip less to the first frame. Works with every agent; `false` keeps the M3 order.
+        public var pipelineStart = true
 
         public init(
             hello: Hello, video: StartVideo? = nil, handshakeTimeout: Duration = .seconds(5),
@@ -208,7 +211,8 @@ public actor ClientSession {
             let control = FramedStream(try await connection.openStream(.control, direction: .bidirectional))
             self.control = control
             setState(.handshaking)
-            await perform(handshake.start(hello: configuration.hello, request: configuration.video))
+            await perform(handshake.start(
+                    hello: configuration.hello, request: configuration.video, pipelined: configuration.pipelineStart))
             armTimeout()
             for try await message in control.controlMessages() {
                 await handle(message)
@@ -276,6 +280,15 @@ public actor ClientSession {
     /// Asks for video, or changes the request, on an established session.
     public func requestVideo(_ request: StartVideo) async {
         await perform(handshake.requestVideo(request))
+        armTimeout()
+    }
+
+    /// Stops video but keeps the connection, the input stream and the pings (M4): for a short
+    /// stay in the background. The session goes back to `.ready`; `requestVideo` resumes with a
+    /// keyframe. Does nothing unless video is running or starting, and nothing against an agent
+    /// that does not list the `"stopVideo"` feature (disconnect instead, as M3 does).
+    public func stopVideo() async {
+        await perform(handshake.stopVideo())
         armTimeout()
     }
 

@@ -202,6 +202,95 @@ import Testing
         try await session.finish()
     }
 
+    @Test func stopVideoStopsTheSourceAndVideoResumesOnTheSameConnection() async throws {
+        let session = try await Streaming.start(listenOn: InMemoryTransport())
+        let frames = session.client.frames
+        let first = Task { try await collectFrames(1, from: frames) }
+        try await session.source.emitWhenPossible(sourceFrame(0, keyframe: true))
+        _ = try await first.value
+
+        await session.client.stopVideo()
+        guard case .ready = await session.client.state else {
+            Issue.record("expected ready after stopVideo")
+            return
+        }
+        try await eventually { await session.source.stopCount == 1 }
+        // The session is still there: the same connection carries the next request.
+
+        await session.client.requestVideo(Samples.start)
+        try await eventually {
+            if case .streaming(_, let config) = await session.client.state { config.epoch == 1 } else { false }
+        }
+        let second = Task { try await collectFrames(1, from: frames) }
+        try await session.source.emitWhenPossible(sourceFrame(1, keyframe: true))
+        let resumed = try await second.value
+        #expect(resumed[0].epoch == 1 && resumed[0].frameID == 1)
+        #expect(await session.source.startRequests.count == 2)
+        try await session.finish()
+    }
+
+    @Test func aStopVideoDuringASlowStartStopsTheSourceAndAnnouncesNothing() async throws {
+        let transport = InMemoryTransport()
+        let source = FakeVideoSource(startDelay: .milliseconds(150))
+        let harness = try await Harness.start(listenOn: transport, source: source)
+        let connection = try await transport.connect(to: harness.endpoint)
+        let control = FramedStream(try await connection.openStream(.control, direction: .bidirectional))
+        try await control.send(.hello(Samples.hello))
+        try await control.send(.startVideo(Samples.start))
+        try await control.send(.stopVideo(StopVideo()))
+        try await control.send(.ping(Ping(id: 1, sentAt: 1)))
+        try await eventually { await source.stopCount == 1 }
+        #expect(await source.startRequests.count == 1)
+        // Then a start that goes through: its config is the first one the viewer sees.
+        var again = Samples.start
+        again.fps = 24
+        try await control.send(.startVideo(again))
+        let config: VideoConfig = try await within {
+            for try await message in control.controlMessages() {
+                if case .videoConfig(let config) = message { return config }
+            }
+            throw TransportError.connectionClosed
+        }
+        #expect(config.fps == 24)
+        await connection.close(.normal)
+        _ = try await within { try await harness.agentResult.value }
+    }
+
+    /// The M3 phone's order: `startVideo` only after the ack. And the agent advertises `stopVideo`.
+    @Test func theM3StartOrderStillWorks() async throws {
+        var configuration = Samples.client(video: Samples.start)
+        configuration.pipelineStart = false
+        let log = EventLog()
+        let source = FakeVideoSource()
+        let transport = InMemoryTransport()
+        let harness = try await Harness.start(listenOn: transport, source: source)
+        let client = ClientSession(transport: transport, endpoint: harness.endpoint, configuration: configuration)
+        let events = client.events
+        let watcher = Task { for await event in events { log.append(event) } }
+        let run = Task { await client.run() }
+        try await eventually { log.isStreaming }
+        let states = log.all.compactMap { event -> String? in
+            guard case .state(let state) = event else { return nil }
+            switch state {
+            case .ready: return "ready"
+            case .startingVideo: return "startingVideo"
+            case .streaming: return "streaming"
+            default: return nil
+            }
+        }
+        #expect(states == ["startingVideo", "streaming"] || states == ["ready", "startingVideo", "streaming"])
+        guard case .streaming(let ack, _) = await client.state else {
+            Issue.record("expected streaming")
+            return
+        }
+        #expect(ack.capabilities.features.contains(Capabilities.stopVideoFeature))
+        await client.stop()
+        _ = try await within { await run.value }
+        _ = try await within { try await harness.agentResult.value }
+        watcher.cancel()
+        await harness.listener.stop()
+    }
+
     @Test func statsReachTheAgentAndTheStatsStream() async throws {
         var configuration = Samples.client(video: Samples.start)
         configuration.statsInterval = .milliseconds(30)

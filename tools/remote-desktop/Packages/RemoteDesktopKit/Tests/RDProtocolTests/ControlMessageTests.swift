@@ -24,7 +24,23 @@ enum Samples {
         .inputStatus(InputStatus(enabled: true)),
         .inputStatus(InputStatus(enabled: false, reason: .accessibilityDenied, secureInput: true, locked: false, doubleClickMs: 500)),
         .videoFailed(VideoFailed(code: .permissionDenied, message: "Screen Recording is off")),
+        // M4
+        .startVideo(StartVideo(codec: "hevc", maxWidth: 10, maxHeight: 20, cursor: StartVideo.cursorLocal, maxBitrate: 8_000_000)),
+        .videoConfig(
+            VideoConfig(
+                epoch: 2, codec: "hevc", width: 2034, height: 1326, fps: 60, bitrate: 4_000_000, displayID: 1,
+                displayWidthPoints: 1512, displayHeightPoints: 982, nativeWidth: 3024, nativeHeight: 1964, cursor: "local")),
+        .stats(ClientStats(framesReceived: 1, network: "cellular", constrained: true)),
+        .stopVideo(StopVideo()),
+        .agentStats(agentStats),
+        .agentStats(AgentStats(targetBitrate: 1, targetFps: 30)),
+        .bye(Bye(reason: Bye.replaced)),
     ]
+
+    static let agentStats = AgentStats(
+        targetBitrate: 6_000_000, sentBitrate: 3_100_000, encodedFps: 59.5, targetFps: 60, framesSkipped: 12,
+        framesDroppedByEncoder: 1, sendDelayMs: 4.5, scale: 0.75, path: .relay, relayRegion: "nyc", state: "steady",
+        transportRttMs: 38.5, retransmitPercent: 0.25)
 }
 
 @Suite struct ControlMessageTests {
@@ -76,6 +92,41 @@ enum Samples {
         #expect(try ControlCodec.decodeJSON(future) == .inputStatus(InputStatus(enabled: false, reason: .init(rawValue: "parentalControls"))))
         let code = Data(#"{"type":"videoFailed","body":{"code":"asleep","message":""}}"#.utf8)
         #expect(try ControlCodec.decodeJSON(code) == .videoFailed(VideoFailed(code: .init(rawValue: "asleep"))))
+    }
+
+    @Test func m4WireShapes() throws {
+        func json(_ message: ControlMessage) throws -> String { String(decoding: try ControlCodec.encodeJSON(message), as: UTF8.self) }
+        #expect(try json(.stopVideo(StopVideo())) == #"{"body":{"streamID":1},"type":"stopVideo"}"#)
+        #expect(
+            try json(.agentStats(Samples.agentStats))
+                == #"{"body":{"encodedFps":59.5,"framesDroppedByEncoder":1,"framesSkipped":12,"path":"relay","relayRegion":"nyc","retransmitPercent":0.25,"scale":0.75,"sendDelayMs":4.5,"sentBitrate":3100000,"state":"steady","targetBitrate":6000000,"targetFps":60,"transportRttMs":38.5},"type":"agentStats"}"#)
+        // A path from a newer agent still decodes.
+        let future = Data(
+            #"{"type":"agentStats","body":{"encodedFps":0,"framesDroppedByEncoder":0,"framesSkipped":0,"path":"satellite","scale":1,"sendDelayMs":0,"sentBitrate":0,"state":"x","targetBitrate":1,"targetFps":30}}"#
+                .utf8)
+        guard case .agentStats(let stats) = try ControlCodec.decodeJSON(future) else {
+            Issue.record("expected agentStats")
+            return
+        }
+        #expect(stats.path == AgentStats.Path(rawValue: "satellite"))
+        #expect(stats.relayRegion == nil && stats.transportRttMs == nil)
+    }
+
+    @Test func codecNegotiation() {
+        // An M3 client against any agent.
+        #expect(negotiateCodec(requested: "h264", client: ["h264"], agent: ["hevc", "h264"]) == "h264")
+        // M4 both sides.
+        #expect(negotiateCodec(requested: "hevc", client: ["hevc", "h264"], agent: ["hevc", "h264"]) == "hevc")
+        // The "H.264 only" switch: the request wins over the client's order.
+        #expect(negotiateCodec(requested: "h264", client: ["hevc", "h264"], agent: ["hevc", "h264"]) == "h264")
+        // The agent cannot encode HEVC.
+        #expect(negotiateCodec(requested: "hevc", client: ["hevc", "h264"], agent: ["h264"]) == "h264")
+        // A request the client does not list itself is not honoured; its list decides.
+        #expect(negotiateCodec(requested: "hevc", client: ["h264"], agent: ["hevc", "h264"]) == "h264")
+        #expect(negotiateCodec(requested: "av1", client: ["av1", "hevc"], agent: ["hevc", "h264"]) == "hevc")
+        // Nothing in common: H.264, which every build since M1 has.
+        #expect(negotiateCodec(requested: "av1", client: ["av1"], agent: ["hevc"]) == "h264")
+        #expect(negotiateCodec(requested: "", client: [], agent: []) == "h264")
     }
 
     @Test func malformedInputThrows() {

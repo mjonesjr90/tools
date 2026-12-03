@@ -21,7 +21,8 @@ private let agentConfig = AgentHandshake.Configuration(
 @Suite struct ClientHandshakeTests {
     @Test func happyPathWithVideo() {
         var client = ClientHandshake()
-        #expect(client.start(hello: Samples.hello, request: Samples.start) == [.send(.hello(Samples.hello))])
+        // The M3 order: `startVideo` waits for the ack.
+        #expect(client.start(hello: Samples.hello, request: Samples.start, pipelined: false) == [.send(.hello(Samples.hello))])
         #expect(client.state == .awaitingAck)
         #expect(client.isWaiting)
 
@@ -31,6 +32,97 @@ private let agentConfig = AgentHandshake.Configuration(
         #expect(client.receive(.videoConfig(Samples.config)) == [.configured(Samples.config)])
         #expect(client.state == .streaming(Samples.ack, Samples.config))
         #expect(!client.isWaiting)
+    }
+
+    @Test func pipelinedStartSendsBothAtOnce() {
+        var client = ClientHandshake()
+        #expect(
+            client.start(hello: Samples.hello, request: Samples.start)
+                == [.send(.hello(Samples.hello)), .send(.startVideo(Samples.start))])
+        #expect(client.state == .awaitingAck)
+        // Nothing more to send on the ack: straight to waiting for the configuration.
+        #expect(client.receive(.helloAck(Samples.ack)) == [.established(Samples.ack)])
+        #expect(client.state == .awaitingConfig(Samples.ack))
+        #expect(client.isWaiting)
+        #expect(client.receive(.videoConfig(Samples.config)) == [.configured(Samples.config)])
+        #expect(client.state == .streaming(Samples.ack, Samples.config))
+    }
+
+    @Test func aRequestChangedBeforeTheAckIsSentOnTheAck() {
+        var client = ClientHandshake()
+        _ = client.start(hello: Samples.hello, request: Samples.start)
+        var newer = Samples.start
+        newer.fps = 60
+        #expect(client.requestVideo(newer) == [])
+        #expect(client.receive(.helloAck(Samples.ack)) == [.established(Samples.ack), .send(.startVideo(newer))])
+        #expect(client.state == .awaitingConfig(Samples.ack))
+    }
+
+    @Test func pipelinedStartRefused() {
+        var client = ClientHandshake()
+        _ = client.start(hello: Samples.hello, request: Samples.start)
+        let reject = Reject(code: .busy, message: "busy")
+        #expect(client.receive(.reject(reject)) == [.fail(reject)])
+        #expect(client.state == .failed(.busy))
+    }
+
+    @Test func stopVideoReturnsToReadyAndVideoResumes() {
+        var ack = Samples.ack
+        ack.capabilities.features.append(Capabilities.stopVideoFeature)
+        var client = ClientHandshake()
+        _ = client.start(hello: Samples.hello, request: Samples.start)
+        // Nothing to stop yet.
+        #expect(client.stopVideo() == [])
+        _ = client.receive(.helloAck(ack))
+        var config = Samples.config
+        config.streamID = 4
+        _ = client.receive(.videoConfig(config))
+
+        #expect(client.stopVideo() == [.send(.stopVideo(StopVideo(streamID: 4)))])
+        #expect(client.state == .ready(ack))
+        #expect(!client.isWaiting)
+        #expect(client.stopVideo() == [])
+        // A configuration the agent sent before it saw the stop is not an error.
+        #expect(client.receive(.videoConfig(config)) == [])
+        #expect(client.state == .ready(ack))
+
+        #expect(client.requestVideo(Samples.start) == [.send(.startVideo(Samples.start))])
+        #expect(client.state == .awaitingConfig(ack))
+        #expect(client.receive(.videoConfig(config)) == [.configured(config)])
+
+        // Stopping while the answer is still awaited works too.
+        _ = client.requestVideo(Samples.start)
+        var waiting = ClientHandshake()
+        _ = waiting.start(hello: Samples.hello, request: Samples.start)
+        _ = waiting.receive(.helloAck(ack))
+        #expect(waiting.stopVideo() == [.send(.stopVideo(StopVideo()))])
+        #expect(waiting.state == .ready(ack))
+    }
+
+    @Test func aVideoConfigInReadyWithoutAStopIsStillAProtocolError() {
+        var client = ClientHandshake()
+        _ = client.start(hello: Samples.hello)
+        _ = client.receive(.helloAck(Samples.ack))
+        #expect(client.receive(.videoConfig(Samples.config)).count == 1)
+        #expect(client.state == .failed(.protocolError))
+    }
+
+    @Test func stopVideoNeedsTheAgentFeature() {
+        var client = ClientHandshake()
+        _ = client.start(hello: Samples.hello, request: Samples.start)
+        _ = client.receive(.helloAck(Samples.ack))
+        _ = client.receive(.videoConfig(Samples.config))
+        #expect(client.stopVideo() == [])
+        #expect(client.state == .streaming(Samples.ack, Samples.config))
+    }
+
+    @Test func agentStatsIsNotPartOfTheHandshakeAndStopVideoIsClientOnly() {
+        var client = ClientHandshake()
+        _ = client.start(hello: Samples.hello, request: Samples.start)
+        #expect(client.receive(.agentStats(Samples.agentStats)) == [])
+        #expect(client.state == .awaitingAck)
+        #expect(client.receive(.stopVideo(StopVideo())).count == 1)
+        #expect(client.state == .failed(.protocolError))
     }
 
     @Test func controlOnlyThenVideoLater() {
@@ -235,11 +327,58 @@ private let agentConfig = AgentHandshake.Configuration(
         .helloAck(Samples.ack),
         .videoConfig(Samples.config),
         .reject(Reject(code: .busy)),
+        .stopVideo(StopVideo()),
+        .agentStats(Samples.agentStats),
     ])
     func anythingButHelloFirstIsAProtocolError(message: ControlMessage) {
         var agent = AgentHandshake(configuration: agentConfig)
         _ = agent.receive(message)
         #expect(agent.state == .failed(.protocolError))
+    }
+
+    @Test func stopVideoReturnsToReadyFromStreamingAndFromAStart() {
+        var agent = AgentHandshake(configuration: agentConfig)
+        _ = agent.receive(.hello(Samples.hello))
+        // Nothing running: ignored.
+        #expect(agent.receive(.stopVideo(StopVideo())) == [])
+        #expect(agent.state == .ready(version: 1))
+
+        _ = agent.receive(.startVideo(Samples.start))
+        _ = agent.videoStarted(Samples.config)
+        #expect(agent.receive(.stopVideo(StopVideo())) == [.stopVideo(StopVideo())])
+        #expect(agent.state == .ready(version: 1))
+        #expect(agent.receive(.requestKeyframe(RequestKeyframe(reason: .gap))) == [])
+
+        // Resume, then stop while the start is still in flight: its result is not announced.
+        #expect(agent.receive(.startVideo(Samples.start)) == [.startVideo(Samples.start)])
+        #expect(agent.receive(.stopVideo(StopVideo())) == [.stopVideo(StopVideo())])
+        #expect(agent.videoStarted(Samples.config) == [])
+        #expect(agent.videoFailed(VideoFailed(code: .other)) == [])
+        #expect(agent.state == .ready(version: 1))
+    }
+
+    /// The pipelined client start against the agent machine: `hello` then `startVideo` with no
+    /// ack in between, accepted and refused.
+    @Test func pipelinedStartAgainstTheAgent() {
+        var client = ClientHandshake()
+        let sent: [ControlMessage] = client.start(hello: Samples.hello, request: Samples.start).compactMap {
+            if case .send(let message) = $0 { message } else { nil }
+        }
+        #expect(sent.count == 2)
+
+        var agent = AgentHandshake(configuration: agentConfig)
+        #expect(agent.receive(sent[0]).first == .send(.helloAck(Samples.ack)))
+        #expect(agent.receive(sent[1]) == [.startVideo(Samples.start)])
+        #expect(agent.state == .startingVideo(version: 1))
+
+        // Refused: the reject goes out once, and the `startVideo` behind the hello is ignored.
+        var busy = AgentHandshake(configuration: agentConfig)
+        let refusal = busy.receive(sent[0], busy: true)
+        #expect(refusal.count == 2)
+        #expect(busy.receive(sent[1]) == [])
+        #expect(busy.state == .failed(.busy))
+        for case .send(let message) in refusal { _ = client.receive(message) }
+        #expect(client.state == .failed(.busy))
     }
 
     @Test func keyframeRequestBeforeVideoIsIgnored() {
@@ -270,7 +409,10 @@ private let agentConfig = AgentHandshake.Configuration(
     }
 
     @Test func agentOnlyMessagesFromTheClientAreProtocolErrors() {
-        for message in [ControlMessage.inputStatus(InputStatus(enabled: true)), .videoFailed(VideoFailed(code: .other))] {
+        for message in [
+            ControlMessage.inputStatus(InputStatus(enabled: true)), .videoFailed(VideoFailed(code: .other)),
+            .agentStats(Samples.agentStats),
+        ] {
             var agent = AgentHandshake(configuration: agentConfig)
             _ = agent.receive(.hello(Samples.hello))
             #expect(agent.receive(message).count == 2)

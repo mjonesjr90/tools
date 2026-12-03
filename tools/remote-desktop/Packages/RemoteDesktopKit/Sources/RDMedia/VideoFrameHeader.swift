@@ -11,6 +11,8 @@ public enum VideoFrameError: Error, Equatable {
     case invalidParameterSets
     /// Too much to describe in the header's length fields.
     case tooLarge
+    /// The codec bits in `flags` hold a value this build cannot decode.
+    case unsupportedCodec(UInt8)
 }
 
 /// The fixed header at the start of every video frame on the wire. All integers are big-endian.
@@ -18,7 +20,8 @@ public enum VideoFrameError: Error, Equatable {
 /// ```
 /// offset size field
 ///   0     1   headerSize          24 in version 1; readers skip any extra bytes
-///   1     1   flags               bit 0 keyframe, bit 1 has parameter sets
+///   1     1   flags               bit 0 keyframe, bit 1 has parameter sets,
+///                                 bits 4–5 codec (0 H.264, 1 HEVC; M4)
 ///   2     1   streamID
 ///   3     1   epoch
 ///   4     4   frameID
@@ -40,6 +43,24 @@ public struct VideoFrameHeader: Sendable, Equatable {
 
         public static let keyframe = Flags(rawValue: 1 << 0)
         public static let hasParameterSets = Flags(rawValue: 1 << 1)
+        /// Bits 4–5: the codec. `0` H.264 (all a pre-M4 sender writes), `1` HEVC, `2–3` reserved.
+        public static let codecMask = Flags(rawValue: 0x30)
+
+        public init(codec: VideoCodec) {
+            switch codec {
+            case .h264: self = []
+            case .hevc: self = Flags(rawValue: 1 << 4)
+            }
+        }
+
+        /// The codec in bits 4–5, or `nil` for a reserved value.
+        public var codec: VideoCodec? {
+            switch (rawValue & Flags.codecMask.rawValue) >> 4 {
+            case 0: .h264
+            case 1: .hevc
+            default: nil
+            }
+        }
     }
 
     /// Bytes from the start of the header to the start of the parameter-set section.
@@ -110,7 +131,7 @@ public enum VideoFrameCoding {
     public static func encodePrefix(of frame: EncodedFrame) throws(VideoFrameError) -> Data {
         let section = try encodeParameterSets(frame.parameterSets)
         guard section.count <= Int(UInt16.max), frame.payload.count <= Int(UInt32.max) else { throw .tooLarge }
-        var flags: VideoFrameHeader.Flags = []
+        var flags = VideoFrameHeader.Flags(codec: frame.codec)
         if frame.isKeyframe { flags.insert(.keyframe) }
         if !section.isEmpty { flags.insert(.hasParameterSets) }
         let header = VideoFrameHeader(
@@ -129,6 +150,9 @@ public enum VideoFrameCoding {
     /// between its `StreamKind` byte and its FIN.
     public static func decode(_ data: Data) throws(VideoFrameError) -> EncodedFrame {
         let header = try VideoFrameHeader(parsing: data)
+        guard let codec = header.flags.codec else {
+            throw .unsupportedCodec((header.flags.rawValue & VideoFrameHeader.Flags.codecMask.rawValue) >> 4)
+        }
         guard data.count >= header.headerSize else { throw .truncated }
         guard header.totalLength == data.count else { throw .lengthMismatch }
         guard header.flags.contains(.hasParameterSets) == (header.parameterSetsLength > 0) else {
@@ -142,7 +166,7 @@ public enum VideoFrameCoding {
             captureTimestamp: header.captureTimestamp, isKeyframe: header.flags.contains(.keyframe),
             parameterSets: parameterSets,
             // A fresh `Data` so consumers get zero-based indices.
-            payload: Data(data[payloadStart...]))
+            payload: Data(data[payloadStart...]), codec: codec)
     }
 
     static func encodeParameterSets(_ sets: [Data]) throws(VideoFrameError) -> Data {

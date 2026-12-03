@@ -88,6 +88,8 @@ public actor AgentSession {
     /// `startTask`, off the control loop, and requests that arrive meanwhile replace each other.
     private var pendingStart: StartVideo?
     private var startTask: Task<Void, Never>?
+    /// A `stopVideo` arrived while a start was in flight.
+    private var stopAfterStart = false
     /// Frame IDs count up from 0 for the whole session, across video restarts.
     private var nextFrameID: UInt32 = 0
     /// The viewer listed the `"input"` feature (and we have a sink), so it may open the input stream.
@@ -119,6 +121,9 @@ public actor AgentSession {
         var capabilities = configuration.capabilities
         capabilities.features.removeAll { $0 == Capabilities.inputFeature }
         if inputSink != nil { capabilities.features.append(Capabilities.inputFeature) }
+        // `stopVideo` is handled here, whatever the source is.
+        capabilities.features.removeAll { $0 == Capabilities.stopVideoFeature }
+        capabilities.features.append(Capabilities.stopVideoFeature)
         handshake = AgentHandshake(
             configuration: .init(
                 minVersion: configuration.minVersion, maxVersion: configuration.maxVersion,
@@ -276,6 +281,8 @@ public actor AgentSession {
                 await source?.requestKeyframe(request)
             case .stats(let stats):
                 eventContinuation.yield(.stats(stats))
+            case .stopVideo:
+                await stopVideo()
             case .fail(let reject):
                 await fail(reject, alreadySent: true)
             }
@@ -295,8 +302,28 @@ public actor AgentSession {
         while let request = pendingStart, endReason == nil {
             pendingStart = nil
             await startVideo(request)
+            if stopAfterStart {
+                stopAfterStart = false
+                // Unless the viewer has asked again since: then the next round reconfigures.
+                if pendingStart == nil, endReason == nil {
+                    videoTask?.cancel()
+                    await source?.stop()
+                }
+            }
         }
         startTask = nil
+    }
+
+    /// The viewer sent `stopVideo`: the source stops, the session stays.
+    private func stopVideo() async {
+        pendingStart = nil
+        guard startTask == nil else {
+            // Never stop a source in the middle of its start: `runStarts` does it right after.
+            stopAfterStart = true
+            return
+        }
+        videoTask?.cancel()
+        await source?.stop()
     }
 
     private func startVideo(_ request: StartVideo) async {
@@ -314,6 +341,8 @@ public actor AgentSession {
                 await source.stop()
                 return
             }
+            // The viewer sent `stopVideo` while capture was starting; `runStarts` stops the source.
+            if case .ready = handshake.state { return }
             // The configuration goes out before the first frame it describes.
             inputReceiver?.setVideo(displayID: video.config.displayID, epoch: video.config.epoch)
             await perform(handshake.videoStarted(video.config))

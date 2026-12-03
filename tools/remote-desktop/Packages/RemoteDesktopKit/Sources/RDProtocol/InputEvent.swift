@@ -1,3 +1,5 @@
+import Foundation
+
 /// One input event from the viewer, as it travels on the input stream (docs/M2-DESIGN.md §2.2).
 ///
 /// Acceleration, click counts, momentum, key repeat and modifier latching are all computed on the
@@ -65,15 +67,46 @@ public struct CursorReport: Sendable, Equatable {
     public var visible: Bool
     /// `displayID` is the display being streamed.
     public var onStreamedDisplay: Bool
+    /// M4. Which `CursorShape` the pointer has. `0`: unknown, draw the arrow. Only meaningful
+    /// once the shape with that ID has been sent; always `0` from an older agent.
+    public var shapeID: UInt16
 
     public init(
-        ackSeq: UInt32, displayID: UInt32, x: UInt16, y: UInt16, visible: Bool = true, onStreamedDisplay: Bool = true
+        ackSeq: UInt32, displayID: UInt32, x: UInt16, y: UInt16, visible: Bool = true, onStreamedDisplay: Bool = true,
+        shapeID: UInt16 = 0
     ) {
+        self.shapeID = shapeID
         self.ackSeq = ackSeq
         self.displayID = displayID
         self.x = x
         self.y = y
         self.visible = visible
         self.onStreamedDisplay = onStreamedDisplay
+    }
+}
+
+/// Agent → client (M4): one pointer image. Sent once per shape per session, before the first
+/// `CursorReport` that names its `id`.
+public struct CursorShape: Sendable, Equatable {
+    /// Assigned by the agent, per session, never 0. An ID can be reused for another image; the
+    /// agent then sends the shape again.
+    public var id: UInt16
+    /// The image's size and hot spot, in image pixels.
+    public var width: Int
+    public var height: Int
+    public var hotX: Int
+    public var hotY: Int
+    /// Image pixels per Mac point: 1 or 2.
+    public var pixelsPerPoint: Int
+    public var png: Data
+
+    public init(id: UInt16, width: Int, height: Int, hotX: Int, hotY: Int, pixelsPerPoint: Int, png: Data) {
+        self.id = id
+        self.width = width
+        self.height = height
+        self.hotX = hotX
+        self.hotY = hotY
+        self.pixelsPerPoint = pixelsPerPoint
+        self.png = png
     }
 }

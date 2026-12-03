@@ -796,3 +796,23 @@ archive changes; they are not part of these steps.
 ## 15. Implementation notes and deviations
 
 *(Filled in as steps land, as in M1 §11, M2 §11 and M3 §13.)*
+
+**Step 1 (wire types, handshakes).**
+
+- `ClientHandshake.start(hello:request:pipelined:)` has a `pipelined` argument (default `true`); that is what
+  `ClientSession.Configuration.pipelineStart` passes. A request changed before the ack is sent again on the ack.
+- `ClientHandshake.stopVideo()` does nothing unless the agent's ack lists `"stopVideo"`, so the rule lives in the
+  state machine and not only in the session. After a stop, a `videoConfig` that was already on its way is
+  ignored in `ready`; without a stop it is still a protocol error.
+- The **agent half of `stopVideo` landed here, not in step 13**: `AgentHandshake` returns `.stopVideo`, so
+  `AgentSession` has to act on it. It stops the source (after a start that is in flight has returned), and
+  always advertises `"stopVideo"`. `ClientSession.stopVideo()` exists too. No M3 peer sends or sees any of it.
+- `cursorShape` (`0x82`) keeps the input stream's common prefix: `type u8, seq u32` (unused, 0), then the body
+  of §2.4. `InputCodec.encode(_: CursorShape)` throws `InputCodecError.malformed` for ID 0, an empty or
+  oversize PNG, or a size that does not fit its field. The 72 KiB agent → client limit is
+  `InputCodec.maxAgentPayloadSize`.
+- Reserved codec values (2, 3) in the frame header fail `VideoFrameCoding.decode` with
+  `VideoFrameError.unsupportedCodec`; the client then treats the frame as missing, like any malformed frame.
+- `StartVideo.cursorInVideo` / `.cursorLocal` name the two `cursor` values.
+- The HEVC branches of `SampleBufferFactory.makeFormatDescription` and `EncodedFrame(encoderOutput:codec:)`
+  came with `VideoCodec.hevc` (the switches must be exhaustive); step 3 adds the encoder and the tests.
