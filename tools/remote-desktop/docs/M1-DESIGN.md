@@ -599,6 +599,9 @@ Local Network and ATS behaviour; the new `Receiver.enqueueImmediately` display p
 
 ## 10. Open questions for the owner
 
+**Answered 2026-12-02:** (1) M3 uses Apple's `swift-certificates`. (2) Listening is off by default in M1.
+(3) Deprecated enqueue calls are fine until M4. (4) Request 60 fps by default, with a 30 fps toggle on the host form.
+
 1. **Certificate generation in M3.** Pairing needs both devices to mint a certificate in-process (iOS has no
    `openssl`). Recommended: add Apple's `swift-certificates` to `RDSecurity` at M3. The alternative is a small
    hand-written X.509 DER encoder with no dependency. M1 is unaffected either way.
