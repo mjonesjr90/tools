@@ -30,16 +30,30 @@ enum VideoTestSupport {
         return pixelBuffer
     }
 
+    /// A `420v` buffer of luma noise around mid grey. Noise does not compress, so the encoder's
+    /// output is as large as its rate control allows; the modest amplitude keeps the first
+    /// keyframe from swamping a small budget.
+    static func makeNoiseBuffer(width: Int, height: Int, rng: inout SplitMix64, mask: UInt64 = 0x0F0F_0F0F_0F0F_0F0F) -> CVPixelBuffer {
+        let pixelBuffer = makePixelBuffer(width: width, height: height, index: 0)
+        CVPixelBufferLockBaseAddress(pixelBuffer, [])
+        defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, []) }
+        let base = CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 0)!.assumingMemoryBound(to: UInt64.self)
+        let words = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 0) * CVPixelBufferGetHeightOfPlane(pixelBuffer, 0) / 8
+        for index in 0..<words { base[index] = 0x6060_6060_6060_6060 &+ (rng.next() & mask) }
+        return pixelBuffer
+    }
+
     /// Encodes `count` synthetic frames and returns the encoder's outputs in order.
     static func encode(
-        width: Int = 640, height: Int = 480, count: Int, forceKeyframeAt: Set<Int> = []
-    ) throws -> [H264Encoder.Output] {
-        let encoder = try H264Encoder(configuration: .init(width: width, height: height, fps: 30))
-        let outputs = Mutex<[H264Encoder.Output]>([])
+        codec: VideoCodec = .h264, width: Int = 640, height: Int = 480, count: Int, forceKeyframeAt: Set<Int> = [],
+        firstTimestamp: UInt64 = 1_000_000
+    ) throws -> [VideoEncoder.Output] {
+        let encoder = try VideoEncoder(configuration: .init(codec: codec, width: width, height: height, fps: 30))
+        let outputs = Mutex<[VideoEncoder.Output]>([])
         for index in 0..<count {
             try encoder.encode(
                 makePixelBuffer(width: width, height: height, index: index),
-                timestamp: MediaTimestamp(microseconds: 1_000_000 + UInt64(index) * 33_333),
+                timestamp: MediaTimestamp(microseconds: firstTimestamp + UInt64(index) * 33_333),
                 forceKeyframe: forceKeyframeAt.contains(index)
             ) { output in
                 outputs.withLock { $0.append(output) }
@@ -50,7 +64,7 @@ enum VideoTestSupport {
         return outputs.withLock { $0 }
     }
 
-    static func frames(_ outputs: [H264Encoder.Output]) -> [EncodedFrame] {
+    static func frames(_ outputs: [VideoEncoder.Output]) -> [EncodedFrame] {
         var frames: [EncodedFrame] = []
         for output in outputs {
             if case .frame(var frame) = output {

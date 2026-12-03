@@ -830,3 +830,19 @@ archive changes; they are not part of these steps.
 - `ConnectTimeline` is a property on both sessions (`timeline`, actor-isolated). Each point is recorded once
   per session; the agent's `connectedMs` is 0 by definition (its session starts with an accepted connection).
   A resume after `stopVideo` is not timed separately yet.
+
+**Step 3 (`VideoEncoder`).**
+
+- **`DataRateLimits` is not set** (settles §3.1 **[A]**). Both low-latency encoders accept the property and
+  ignore it: with and without it the output of a 150-frame run was byte for byte the same, on content that
+  fits the budget and on content whose first second ran at 17–23 Mbit/s against a 4 Mbit/s target.
+  `AverageBitRate` alone steers the encoder.
+- `setBitrate` measured in the tests (640×480, 30 fps, 4-bit luma noise): 4 Mbit/s → 500 kbit/s shows in the
+  very next second (about 0.4 Mbit/s) on both codecs, with no keyframe. Full-range noise is useless as test
+  content: the first keyframe alone is 390–610 KiB and the encoder then drops most frames.
+- `VideoEncoder.isSupported(_:)` replaces the static property `isSupported` (a property and a method cannot share
+  the name). `Configuration.defaultBitrate` takes the codec. Neither old spelling was used by the apps.
+- `SampleBufferFactory.init()` and `VideoDisplaySink.init(layer:)` lost the `codec` argument outright; no app
+  passed it. Both expose `codec` (optional, known after the first keyframe). A delta frame of another codec
+  than the current format throws `missingFormatDescription`, so the sink asks for a keyframe.
+- `H264Encoder` is a deprecated typealias: the Mac app builds with two deprecation warnings until step 6.
