@@ -37,13 +37,27 @@ import Testing
         #expect(later.clockOffsetMicroseconds == 1_000)
     }
 
-    @Test func smoothingMovesAFifthOfTheWay() throws {
+    private func rtt(_ estimator: inout ClockOffsetEstimator, _ id: UInt32, ms: UInt64) -> Double {
+        let sentAt = UInt64(id) * 1_000_000
+        return estimator.record(Pong(id: id, sentAt: sentAt, receivedAt: 0), now: sentAt + ms * 1000)?.smoothedRttMs ?? -1
+    }
+
+    @Test func smoothedRttIsSeededWithTheMinimumOfTheFirstThree() {
         var estimator = ClockOffsetEstimator()
-        _ = estimator.record(Pong(id: 1, sentAt: 0, receivedAt: 0), now: 10_000)
-        let recorded5 = estimator.record(Pong(id: 2, sentAt: 20_000, receivedAt: 0), now: 40_000)
-        let second = try #require(recorded5)
-        #expect(second.rttMs == 20)
-        #expect(abs(second.smoothedRttMs - 12) < 0.0001)
+        // The first exchanges race the handshake and capture start-up.
+        #expect(rtt(&estimator, 1, ms: 400) == 400)
+        #expect(rtt(&estimator, 2, ms: 30) == 30)
+        #expect(rtt(&estimator, 3, ms: 250) == 30)
+        // From the fourth sample on it is an ordinary moving average.
+        #expect(abs(rtt(&estimator, 4, ms: 40) - 32) < 0.0001)
+    }
+
+    @Test func smoothingMovesAFifthOfTheWay() {
+        var estimator = ClockOffsetEstimator()
+        for id in 1...3 { _ = rtt(&estimator, UInt32(id), ms: 10) }
+        #expect(abs(rtt(&estimator, 4, ms: 20) - 12) < 0.0001)
+        #expect(abs(rtt(&estimator, 5, ms: 12) - 12) < 0.0001)
+        #expect(estimator.latest?.rttMs == 12)
     }
 
     @Test func pongFromTheFutureIsIgnored() {

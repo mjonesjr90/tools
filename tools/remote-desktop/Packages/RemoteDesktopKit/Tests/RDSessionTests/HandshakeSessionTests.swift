@@ -138,6 +138,147 @@ import Testing
         _ = try await within { try await harness.agentResult.value }
     }
 
+    @Test func failingSourceTellsTheClientWhyAndARetryWorks() async throws {
+        let transport = InMemoryTransport()
+        let source = FakeVideoSource(failStart: true)
+        let harness = try await Harness.start(listenOn: transport, source: source)
+        let client = ClientSession(
+            transport: transport, endpoint: harness.endpoint,
+            configuration: Samples.client(video: Samples.start, handshakeTimeout: .milliseconds(400)))
+        let run = Task { await client.run() }
+        let clock = ContinuousClock()
+        let start = clock.now
+
+        let collected: [ClientSession.Event] = try await within {
+            var events: [ClientSession.Event] = []
+            var failures = 0
+            for await event in client.events {
+                events.append(event)
+                guard case .videoFailed = event else { continue }
+                failures += 1
+                if failures == 2 { break }
+                // The session is still connected, so asking again needs no reconnect.
+                await client.requestVideo(Samples.start)
+            }
+            return events
+        }
+        let failures = collected.compactMap { event -> VideoFailed? in
+            if case .videoFailed(let failure) = event { failure } else { nil }
+        }
+        #expect(failures == Array(repeating: VideoFailed(code: .permissionDenied, message: "Screen Recording is off"), count: 2))
+        // The first answer came well inside the timeout, and the client went back to ready each time.
+        #expect(clock.now - start < .milliseconds(400))
+        let states = collected.compactMap { event -> String? in
+            switch event {
+            case .state(.startingVideo): "starting"
+            case .state(.ready): "ready"
+            default: nil
+            }
+        }
+        #expect(states == ["starting", "ready", "starting", "ready"])
+        #expect(await source.startRequests.count == 2)
+
+        // Nothing times out afterwards.
+        try await Task.sleep(for: .milliseconds(600))
+        guard case .ready = await client.state else {
+            Issue.record("expected ready, got \(await client.state)")
+            return
+        }
+        await client.stop()
+        #expect(try await within { await run.value } == .stopped)
+        _ = try await within { try await harness.agentResult.value }
+    }
+
+    @Test func clientStillTimesOutWhenAnOldAgentNeverAnswersStartVideo() async throws {
+        let transport = InMemoryTransport()
+        let listener = try await transport.listen(on: .loopback(port: 0))
+        // An M1-style agent: accepts the session, then says nothing about video.
+        let agent = Task {
+            for try await connection in listener.connections {
+                for try await stream in connection.inboundStreams {
+                    guard try await stream.readKindByte() == StreamKind.control.rawValue else { continue }
+                    let control = FramedStream(stream)
+                    for try await message in control.controlMessages() {
+                        if case .hello = message {
+                            try await control.send(
+                                .helloAck(HelloAck(version: 1, agentName: "Old Mac", capabilities: Samples.capabilities, sessionID: "s")))
+                        }
+                    }
+                }
+            }
+        }
+        let client = ClientSession(
+            transport: transport, endpoint: Endpoint(host: "x", port: listener.port),
+            configuration: Samples.client(video: Samples.start, handshakeTimeout: .milliseconds(200)))
+        #expect(try await within { await client.run() } == .timedOut)
+        agent.cancel()
+        await listener.stop()
+    }
+
+    @Test func pingsAreAnsweredWhileASlowVideoStartIsRunning() async throws {
+        let transport = InMemoryTransport()
+        let source = FakeVideoSource(startDelay: .milliseconds(400))
+        let harness = try await Harness.start(listenOn: transport, source: source)
+        let connection = try await transport.connect(to: harness.endpoint)
+        let control = FramedStream(try await connection.openStream(.control, direction: .bidirectional))
+        try await control.send(.hello(Samples.hello))
+        try await control.send(.startVideo(Samples.start))
+        try await control.send(.ping(Ping(id: 1, sentAt: 1)))
+        try await control.send(.ping(Ping(id: 2, sentAt: 2)))
+
+        let clock = ContinuousClock()
+        let start = clock.now
+        let replies: [(String, Duration)] = try await within {
+            var replies: [(String, Duration)] = []
+            for try await message in control.controlMessages() {
+                switch message {
+                case .helloAck: replies.append(("ack", clock.now - start))
+                case .pong(let pong): replies.append(("pong\(pong.id)", clock.now - start))
+                case .videoConfig: replies.append(("config", clock.now - start))
+                default: break
+                }
+                if replies.count == 4 { break }
+            }
+            return replies
+        }
+        // The pongs overtake the video start instead of queueing behind it.
+        #expect(replies.map(\.0) == ["ack", "pong1", "pong2", "config"])
+        #expect(replies[2].1 < .milliseconds(300))
+        #expect(replies[3].1 >= .milliseconds(350))
+        await connection.close(.normal)
+        _ = try await within { try await harness.agentResult.value }
+    }
+
+    @Test func aStartVideoDuringAStartIsCoalesced() async throws {
+        let transport = InMemoryTransport()
+        let source = FakeVideoSource(startDelay: .milliseconds(100))
+        let harness = try await Harness.start(listenOn: transport, source: source)
+        let connection = try await transport.connect(to: harness.endpoint)
+        let control = FramedStream(try await connection.openStream(.control, direction: .bidirectional))
+        try await control.send(.hello(Samples.hello))
+        var requests: [StartVideo] = []
+        for fps in [30, 24, 15, 60] {
+            var request = Samples.start
+            request.fps = fps
+            requests.append(request)
+            try await control.send(.startVideo(request))
+        }
+        let configs: [VideoConfig] = try await within {
+            var configs: [VideoConfig] = []
+            for try await message in control.controlMessages() {
+                guard case .videoConfig(let config) = message else { continue }
+                configs.append(config)
+                if config.fps == 60 { break }
+            }
+            return configs
+        }
+        // The first request was already running; of the three that arrived meanwhile only the newest ran.
+        #expect(configs.map(\.fps) == [30, 60])
+        #expect(await source.startRequests == [requests[0], requests[3]])
+        await connection.close(.normal)
+        _ = try await within { try await harness.agentResult.value }
+    }
+
     @Test func versionMismatchIsRejected() async throws {
         let transport = InMemoryTransport()
         let harness = try await Harness.start(listenOn: transport)

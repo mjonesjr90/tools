@@ -341,6 +341,9 @@ public actor ClientSession {
             case .configured:
                 startVideoTimer()
             case .videoFailed(let failure):
+                // The state change (back to ready) is published first, so a consumer that resets
+                // on state changes doesn't wipe the failure it is about to be told.
+                syncState()
                 eventContinuation.yield(.videoFailed(failure))
             case .fail(let reject):
                 if endReason == nil {

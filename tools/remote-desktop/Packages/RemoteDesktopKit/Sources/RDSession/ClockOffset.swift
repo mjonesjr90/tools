@@ -29,6 +29,9 @@ public struct ClockOffsetEstimator: Sendable {
 
     private var window: [Sample] = []
     private var smoothed: Double?
+    private var sampleCount = 0
+    /// The smoothed value starts as the smallest of this many samples.
+    static let seedSamples = 3
     private let windowSize: Int
 
     public init(windowSize: Int = 8) {
@@ -50,7 +53,16 @@ public struct ClockOffsetEstimator: Sendable {
         if window.count > windowSize { window.removeFirst(window.count - windowSize) }
 
         let rttMs = Double(rtt) / 1000
-        let smoothedMs = smoothed.map { $0 * 0.8 + rttMs * 0.2 } ?? rttMs
+        // The first exchanges of a session compete with the handshake and video start-up and can
+        // be far too long. Seeding the average with one of those would take seconds to wear off,
+        // so the first few samples only ever lower it.
+        sampleCount += 1
+        let smoothedMs: Double =
+            if let smoothed {
+                sampleCount <= Self.seedSamples ? min(smoothed, rttMs) : smoothed * 0.8 + rttMs * 0.2
+            } else {
+                rttMs
+            }
         smoothed = smoothedMs
         // The window is never empty here.
         let best = window.min { $0.rtt < $1.rtt }!

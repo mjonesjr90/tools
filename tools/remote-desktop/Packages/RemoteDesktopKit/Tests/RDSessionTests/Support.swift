@@ -65,19 +65,25 @@ actor FakeVideoSource: VideoSource {
     /// The most frames ever inside the current gate at once, sampled at each emit.
     private(set) var peakInFlight = 0
     private let failStart: Bool
+    private let startDelay: Duration?
     private let (keyframeSignal, keyframeContinuation) = AsyncStream<RequestKeyframe>.makeStream()
     private var frameContinuation: AsyncStream<EncodedFrame>.Continuation?
 
-    struct StartFailed: Error {}
+    struct StartFailed: Error, VideoFailureConvertible {
+        var videoFailure: VideoFailed { VideoFailed(code: .permissionDenied, message: "Screen Recording is off") }
+    }
 
-    init(failStart: Bool = false) {
+    /// - Parameter startDelay: How long `start` takes, like a real capture start-up.
+    init(failStart: Bool = false, startDelay: Duration? = nil) {
         self.failStart = failStart
+        self.startDelay = startDelay
     }
 
     nonisolated var keyframes: AsyncStream<RequestKeyframe> { keyframeSignal }
 
     func start(_ request: StartVideo, gate: FrameGate) async throws -> VideoStream {
         startRequests.append(request)
+        if let startDelay { try? await Task.sleep(for: startDelay) }
         if failStart { throw StartFailed() }
         frameContinuation?.finish()
         let (frames, continuation) = AsyncStream<EncodedFrame>.makeStream()

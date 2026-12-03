@@ -73,6 +73,10 @@ public actor AgentSession {
     private var timeoutTask: Task<Void, Never>?
     private var graceTask: Task<Void, Never>?
     private var videoTask: Task<Void, Never>?
+    /// The newest `startVideo` not yet acted on. Starting capture is slow, so it runs on
+    /// `startTask`, off the control loop, and requests that arrive meanwhile replace each other.
+    private var pendingStart: StartVideo?
+    private var startTask: Task<Void, Never>?
     /// Frame IDs count up from 0 for the whole session, across video restarts.
     private var nextFrameID: UInt32 = 0
 
@@ -122,6 +126,9 @@ public actor AgentSession {
         // lets the control stream process a goodbye that was already received.
         for task in streamTasks { await task.value }
         videoTask?.cancel()
+        // Not awaited: a start that is still waiting on the system must not hold the session open.
+        // If it finishes later it sees the session is over and stops the source again.
+        startTask?.cancel()
         await source?.stop()
         // The connection is closed and the source has finished its stream, so this ends promptly.
         await videoTask?.value
@@ -195,7 +202,7 @@ public actor AgentSession {
                 client = hello
                 eventContinuation.yield(.established(hello, version: version))
             case .startVideo(let request):
-                await startVideo(request)
+                scheduleStart(request)
             case .forceKeyframe(let request):
                 await source?.requestKeyframe(request)
             case .stats(let stats):
@@ -206,15 +213,38 @@ public actor AgentSession {
         }
     }
 
+    /// Starting capture can take hundreds of milliseconds (it waits on ScreenCaptureKit). Doing
+    /// that inside the control loop would delay every pong behind it and inflate the viewer's
+    /// first round-trip measurements, so it runs on its own task.
+    private func scheduleStart(_ request: StartVideo) {
+        pendingStart = request
+        guard startTask == nil else { return }
+        startTask = Task { await self.runStarts() }
+    }
+
+    private func runStarts() async {
+        while let request = pendingStart, endReason == nil {
+            pendingStart = nil
+            await startVideo(request)
+        }
+        startTask = nil
+    }
+
     private func startVideo(_ request: StartVideo) async {
         guard let source else {
-            await perform(handshake.videoFailed(VideoFailed(code: .noSource, message: "this agent has no video source")))
-            eventContinuation.yield(.videoFailed("this agent has no video source"))
+            let failure = VideoFailed(code: .noSource, message: "this agent has no video source")
+            await perform(handshake.videoFailed(failure))
+            eventContinuation.yield(.videoFailed(failure.message))
             return
         }
         do {
             let gate = FrameGate()
             let video = try await source.start(request, gate: gate)
+            guard endReason == nil else {
+                // The session ended while capture was starting; `run()` has already stopped the source once.
+                await source.stop()
+                return
+            }
             // The configuration goes out before the first frame it describes.
             await perform(handshake.videoStarted(video.config))
             eventContinuation.yield(.videoStarted(video.config))
@@ -226,8 +256,11 @@ public actor AgentSession {
                 await self.sendFrames(of: video, gate: gate)
             }
         } catch {
-            await perform(handshake.videoFailed(VideoFailed(code: .other, message: String(describing: error))))
-            eventContinuation.yield(.videoFailed(String(describing: error)))
+            let failure =
+                (error as? any VideoFailureConvertible)?.videoFailure
+                ?? VideoFailed(code: .other, message: String(describing: error))
+            await perform(handshake.videoFailed(failure))
+            eventContinuation.yield(.videoFailed(failure.message))
         }
     }
 
