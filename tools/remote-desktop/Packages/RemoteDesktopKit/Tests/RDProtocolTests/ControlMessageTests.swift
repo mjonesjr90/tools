@@ -1,0 +1,85 @@
+import Foundation
+import Testing
+@testable import RDProtocol
+
+enum Samples {
+    static let capabilities = Capabilities(maxVideoWidth: 2868, maxVideoHeight: 1320, maxFps: 60, features: ["datagrams"])
+    static let hello = Hello(deviceName: "Test iPhone", deviceModel: "iPhone18,1", appVersion: "0.1", capabilities: capabilities)
+    static let ack = HelloAck(version: 1, agentName: "Test Mac", capabilities: capabilities, sessionID: "s-1")
+    static let start = StartVideo(maxWidth: 1920, maxHeight: 1200, fps: 30)
+    static let config = VideoConfig(width: 1920, height: 1200, fps: 30, bitrate: 8_000_000, displayID: 1)
+
+    static let all: [ControlMessage] = [
+        .hello(hello),
+        .helloAck(ack),
+        .reject(Reject(code: .busy, message: "another viewer is connected")),
+        .startVideo(start),
+        .startVideo(StartVideo(displayID: 7, maxWidth: 10, maxHeight: 20)),
+        .videoConfig(config),
+        .requestKeyframe(RequestKeyframe(reason: .gap)),
+        .stats(ClientStats(framesReceived: 10, bytesReceived: .max, lastFrameID: 9, latencyMs: 41.5, rttMs: 12.25)),
+        .ping(Ping(id: 3, sentAt: 1_000_000)),
+        .pong(Pong(id: 3, sentAt: 1_000_000, receivedAt: .max)),
+        .bye(Bye(reason: "user")),
+    ]
+}
+
+@Suite struct ControlMessageTests {
+    @Test(arguments: Samples.all)
+    func roundTripsThroughAFrame(message: ControlMessage) throws {
+        let frame = try ControlCodec.encode(message)
+        #expect(frame.kind == .control)
+        #expect(try ControlCodec.decode(frame) == message)
+    }
+
+    @Test func wireShapeIsPinned() throws {
+        let json = String(decoding: try ControlCodec.encodeJSON(.ping(Ping(id: 7, sentAt: 42))), as: UTF8.self)
+        #expect(json == #"{"body":{"id":7,"sentAt":42},"type":"ping"}"#)
+
+        let start = String(decoding: try ControlCodec.encodeJSON(.startVideo(Samples.start)), as: UTF8.self)
+        #expect(start == #"{"body":{"codec":"h264","fps":30,"maxHeight":1200,"maxWidth":1920},"type":"startVideo"}"#)
+    }
+
+    @Test func unknownTypeDecodesToUnknown() throws {
+        let data = Data(#"{"type":"teleport","body":{"x":1}}"#.utf8)
+        #expect(try ControlCodec.decodeJSON(data) == .unknown(type: "teleport"))
+        // A body is not required for a type we don't know.
+        #expect(try ControlCodec.decodeJSON(Data(#"{"type":"teleport"}"#.utf8)) == .unknown(type: "teleport"))
+    }
+
+    @Test func unknownKeysAreIgnored() throws {
+        let data = Data(#"{"type":"ping","body":{"id":1,"sentAt":2,"future":[1,2,3]},"extra":true}"#.utf8)
+        #expect(try ControlCodec.decodeJSON(data) == .ping(Ping(id: 1, sentAt: 2)))
+    }
+
+    @Test func unknownRejectCodeAndKeyframeReasonStillDecode() throws {
+        let reject = Data(#"{"type":"reject","body":{"code":"maintenance","message":""}}"#.utf8)
+        #expect(try ControlCodec.decodeJSON(reject) == .reject(Reject(code: .init(rawValue: "maintenance"))))
+        let keyframe = Data(#"{"type":"requestKeyframe","body":{"streamID":1,"reason":"whim"}}"#.utf8)
+        #expect(try ControlCodec.decodeJSON(keyframe) == .requestKeyframe(RequestKeyframe(reason: .init(rawValue: "whim"))))
+    }
+
+    @Test func malformedInputThrows() {
+        for text in ["", "not json", "[]", #"{"body":{}}"#, #"{"type":"ping","body":{"id":"x"}}"#, #"{"type":"hello"}"#] {
+            #expect(throws: ControlCodecError.self) { try ControlCodec.decodeJSON(Data(text.utf8)) }
+        }
+    }
+
+    @Test func rejectsNonControlFrames() {
+        #expect(throws: ControlCodecError.notControlFrame(rawKind: MessageKind.input.rawValue)) {
+            try ControlCodec.decode(Frame(kind: .input, payload: []))
+        }
+    }
+
+    @Test func unknownCannotBeEncoded() {
+        #expect(throws: ControlCodecError.cannotEncodeUnknown) {
+            try ControlCodec.encode(.unknown(type: "x"))
+        }
+    }
+
+    @Test func everySampleFitsTheControlFrameLimit() throws {
+        for message in Samples.all {
+            #expect(try ControlCodec.encode(message).payload.count < FrameDecoder.defaultMaxPayloadSize)
+        }
+    }
+}

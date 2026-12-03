@@ -1,0 +1,411 @@
+import Foundation
+import RDMedia
+import RDProtocol
+import RDTransport
+
+/// The viewer's side of a session: connects, runs the handshake, keeps measuring round-trip time,
+/// and receives video, handing frames out in order.
+///
+/// Typical use:
+/// ```swift
+/// let session = ClientSession(transport: transport, endpoint: endpoint, configuration: .init(hello: hello, video: request))
+/// Task { for await event in session.events { /* update UI */ } }
+/// Task { for await frame in session.frames { /* decode and display */ } }
+/// let reason = await session.run()     // returns when the session is over
+/// ```
+///
+/// Frames arrive one per stream and can overtake each other; the session reorders them, and when
+/// one is missing for too long it asks the agent for a keyframe by itself.
+public actor ClientSession {
+    public struct Configuration: Sendable {
+        public var hello: Hello
+        /// Request video as soon as the agent accepts. `nil` runs the control channel only.
+        public var video: StartVideo?
+        /// How long to wait for each handshake answer.
+        public var handshakeTimeout: Duration
+        public var pingInterval: Duration
+        /// How patiently out-of-order frames are waited for.
+        public var reorder: FrameReorderBuffer.Configuration
+        /// How often `ClientStats` are sent to the agent and published on `stats` while streaming.
+        public var statsInterval: Duration
+        /// How many in-order frames may wait in `frames` for the consumer. When it is full, new
+        /// frames are discarded and a keyframe is requested once there is room again.
+        public var frameBufferLimit: Int
+
+        public init(
+            hello: Hello, video: StartVideo? = nil, handshakeTimeout: Duration = .seconds(5),
+            pingInterval: Duration = .seconds(1), reorder: FrameReorderBuffer.Configuration = .init(),
+            statsInterval: Duration = .seconds(1), frameBufferLimit: Int = 120
+        ) {
+            self.hello = hello
+            self.video = video
+            self.handshakeTimeout = handshakeTimeout
+            self.pingInterval = pingInterval
+            self.reorder = reorder
+            self.statsInterval = statsInterval
+            self.frameBufferLimit = max(frameBufferLimit, 1)
+        }
+    }
+
+    public enum State: Sendable, Equatable {
+        case idle
+        case connecting
+        case handshaking
+        /// Connected and accepted; no video requested.
+        case ready(HelloAck)
+        /// Video requested; waiting for the agent's configuration.
+        case startingVideo(HelloAck)
+        case streaming(HelloAck, VideoConfig)
+        case ended(SessionEndReason)
+    }
+
+    public enum Event: Sendable, Equatable {
+        case state(State)
+        case roundTrip(RoundTrip)
+    }
+
+    /// State changes and measurements, in order. **Single consumer.** Finishes when the session ends.
+    public nonisolated let events: AsyncStream<Event>
+
+    /// Video frames in `frameID` order, ready to decode: the first frame, and the first frame
+    /// after any gap, is always a keyframe. **Single consumer.** Finishes when the session ends.
+    public nonisolated let frames: AsyncStream<EncodedFrame>
+
+    /// Video statistics, published every `Configuration.statsInterval` while streaming. Only the
+    /// latest value is kept for a slow consumer. **Single consumer.** Finishes when the session ends.
+    public nonisolated let stats: AsyncStream<ClientStats>
+
+    public private(set) var state: State = .idle
+    /// The most recent round-trip measurement, once the first pong has arrived.
+    public var roundTrip: RoundTrip? { estimator.latest }
+
+    private let transport: any Transport
+    private let endpoint: Endpoint
+    private let configuration: Configuration
+    private let now: @Sendable () -> UInt64
+    private let eventContinuation: AsyncStream<Event>.Continuation
+
+    private var handshake = ClientHandshake()
+    private var estimator = ClockOffsetEstimator()
+    private var connection: (any TransportConnection)?
+    private var control: FramedStream?
+    private var endReason: SessionEndReason?
+    private var stopRequested = false
+    private var pingTask: Task<Void, Never>?
+    private var timeoutTask: Task<Void, Never>?
+    private var nextPingID: UInt32 = 0
+
+    private let frameContinuation: AsyncStream<EncodedFrame>.Continuation
+    private let statsContinuation: AsyncStream<ClientStats>.Continuation
+    private var reorder: FrameReorderBuffer
+    private var inboundTask: Task<Void, Never>?
+    private var videoTimerTask: Task<Void, Never>?
+    private var counters = ClientStats()
+    private var overflowDropped: UInt64 = 0
+    private var smoothedLatencyMs: Double?
+    private var lastStatsSent: ContinuousClock.Instant?
+
+    /// - Parameter now: The local clock in microseconds. Injectable for tests.
+    public init(
+        transport: any Transport, endpoint: Endpoint, configuration: Configuration,
+        now: @escaping @Sendable () -> UInt64 = { MediaTimestamp.hostNow.microseconds }
+    ) {
+        self.transport = transport
+        self.endpoint = endpoint
+        self.configuration = configuration
+        self.now = now
+        reorder = FrameReorderBuffer(configuration: configuration.reorder)
+        (events, eventContinuation) = AsyncStream.makeStream()
+        (frames, frameContinuation) = AsyncStream.makeStream(
+            bufferingPolicy: .bufferingOldest(configuration.frameBufferLimit))
+        (stats, statsContinuation) = AsyncStream.makeStream(bufferingPolicy: .bufferingNewest(1))
+    }
+
+    /// Connects and runs the session until it ends. Call once.
+    public func run() async -> SessionEndReason {
+        guard case .idle = state else { return endReason ?? .stopped }
+        if stopRequested { return finish(.stopped) }
+        setState(.connecting)
+
+        let connection: any TransportConnection
+        do {
+            connection = try await transport.connect(to: endpoint)
+        } catch {
+            return finish(endReason ?? .connectFailed(String(describing: error)))
+        }
+        self.connection = connection
+        if stopRequested {
+            await connection.close(.normal)
+            return finish(.stopped)
+        }
+
+        inboundTask = Task { await self.receiveStreams(from: connection) }
+        do {
+            let control = FramedStream(try await connection.openStream(.control, direction: .bidirectional))
+            self.control = control
+            setState(.handshaking)
+            await perform(handshake.start(hello: configuration.hello, request: configuration.video))
+            armTimeout()
+            for try await message in control.controlMessages() {
+                await handle(message)
+                if endReason != nil { break }
+            }
+        } catch {
+            // Falls through: without a recorded reason this is a lost connection.
+        }
+
+        pingTask?.cancel()
+        timeoutTask?.cancel()
+        videoTimerTask?.cancel()
+        await connection.close(.normal)
+        // Closing ends the inbound streams; cancelling covers a transport that is slow to say so.
+        inboundTask?.cancel()
+        return finish(endReason ?? .connectionLost)
+    }
+
+    /// Ends the session. `run()` returns `.stopped`.
+    public func stop() async {
+        stopRequested = true
+        if endReason == nil { endReason = .stopped }
+        if let control {
+            try? await control.send(.bye(Bye(reason: "stopped")))
+        }
+        await connection?.close(.normal)
+    }
+
+    /// Asks for video, or changes the request, on an established session.
+    public func requestVideo(_ request: StartVideo) async {
+        await perform(handshake.requestVideo(request))
+        armTimeout()
+    }
+
+    /// Call when the decoder or display has lost sync (a decode error, or the app returning to
+    /// the foreground with a flushed layer). Asks the agent to make its next frame a keyframe and
+    /// withholds frames from `frames` until that keyframe arrives. Repeated calls within
+    /// `Configuration.reorder.keyframeRequestInterval` send only one request. Ignored unless
+    /// video is streaming.
+    ///
+    /// Gaps in the frame sequence need no call: the session requests those keyframes itself.
+    public func requestKeyframe(_ reason: RequestKeyframe.Reason) async {
+        guard case .streaming = state else { return }
+        if reorder.awaitKeyframe(now: .now).contains(.requestKeyframe) {
+            await sendKeyframeRequest(reason)
+        }
+    }
+
+    /// The video counters so far.
+    public var videoStats: ClientStats {
+        var stats = counters
+        stats.framesDropped = reorder.droppedCount + overflowDropped
+        stats.latencyMs = smoothedLatencyMs ?? 0
+        stats.rttMs = estimator.latest?.smoothedRttMs ?? 0
+        return stats
+    }
+
+    /// Tell the session a frame from `frames` was handed to the display, so the statistics can
+    /// count it and measure capture-to-display latency.
+    public func noteDisplayed(_ frame: EncodedFrame) {
+        counters.framesDisplayed += 1
+        // Peer clock minus ours; without it the two clocks can't be compared.
+        guard let offset = estimator.latest?.clockOffsetMicroseconds else { return }
+        let capturedLocally = Int64(clamping: frame.captureTimestamp.microseconds) - offset
+        let latencyMs = Double(Int64(clamping: now()) - capturedLocally) / 1000
+        // Clock-offset error can push a tiny latency slightly negative; anything wilder is noise.
+        guard latencyMs > -50, latencyMs < 10_000 else { return }
+        let clamped = max(latencyMs, 0)
+        smoothedLatencyMs = smoothedLatencyMs.map { $0 * 0.9 + clamped * 0.1 } ?? clamped
+    }
+
+    // MARK: Video
+
+    private nonisolated func receiveStreams(from connection: any TransportConnection) async {
+        await withDiscardingTaskGroup { group in
+            do {
+                for try await stream in connection.inboundStreams {
+                    // One task per stream: a frame that is slow to arrive must not hold up the next.
+                    group.addTask { await self.receive(stream) }
+                }
+            } catch {
+                // The connection ended; `run()` reports why.
+            }
+        }
+    }
+
+    private nonisolated func receive(_ stream: any TransportStream) async {
+        guard let kindByte = try? await stream.readKindByte() else { return }
+        guard StreamKind(rawValue: kindByte) == .video else {
+            // A kind this build doesn't know: drain and ignore, never fail the connection.
+            while let chunk = try? await stream.receive(atMost: 64 * 1024), !chunk.endOfStream {}
+            return
+        }
+        // A frame that is too large or malformed is dropped here. Its ID then never shows up,
+        // which the reorder buffer treats like any other gap.
+        guard let data = try? await stream.readToEnd(limit: VideoFrameCoding.maxFrameSize),
+            let frame = try? VideoFrameCoding.decode(data)
+        else { return }
+        await received(frame, byteCount: data.count + 1)
+    }
+
+    private func received(_ frame: EncodedFrame, byteCount: Int) async {
+        guard endReason == nil else { return }
+        counters.framesReceived += 1
+        counters.bytesReceived += UInt64(byteCount)
+        await apply(reorder.insert(frame, now: .now))
+    }
+
+    private func apply(_ outputs: [FrameReorderBuffer.Output]) async {
+        // Deliveries first and without suspending, so two batches can never interleave.
+        var needsKeyframe = false
+        var overflowed = false
+        for output in outputs {
+            switch output {
+            case .deliver(let frame):
+                if overflowed {
+                    overflowDropped += 1
+                } else if case .dropped = frameContinuation.yield(frame) {
+                    // The consumer is not keeping up. Everything after a discarded frame is
+                    // undecodable, so start again from a keyframe.
+                    overflowed = true
+                    overflowDropped += 1
+                } else {
+                    counters.lastFrameID = frame.frameID
+                }
+            case .requestKeyframe:
+                needsKeyframe = true
+            }
+        }
+        if overflowed, reorder.awaitKeyframe(now: .now).contains(.requestKeyframe) {
+            needsKeyframe = true
+        }
+        if needsKeyframe { await sendKeyframeRequest(.gap) }
+    }
+
+    private func sendKeyframeRequest(_ reason: RequestKeyframe.Reason) async {
+        guard case .streaming(_, let config) = state, let control else { return }
+        counters.keyframeRequests += 1
+        try? await control.send(.requestKeyframe(RequestKeyframe(streamID: config.streamID, reason: reason)))
+    }
+
+    /// Lets waiting frames time out, and publishes statistics, while video is streaming.
+    private func startVideoTimer() {
+        guard videoTimerTask == nil else { return }
+        // A few checks per `maxWait`, as the reorder buffer asks.
+        let interval = min(max(configuration.reorder.maxWait / 4, .milliseconds(10)), .milliseconds(100))
+        videoTimerTask = Task { [weak self] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: interval) } catch { return }
+                await self?.videoTimerFired()
+            }
+        }
+    }
+
+    private func videoTimerFired() async {
+        guard endReason == nil, case .streaming = state else { return }
+        let now = ContinuousClock.now
+        await apply(reorder.tick(now: now))
+        if let lastStatsSent, now - lastStatsSent < configuration.statsInterval { return }
+        lastStatsSent = now
+        let stats = videoStats
+        statsContinuation.yield(stats)
+        try? await control?.send(.stats(stats))
+    }
+
+    // MARK: Messages
+
+    private func handle(_ message: ControlMessage) async {
+        switch message {
+        case .ping(let ping):
+            try? await control?.send(.pong(Pong(id: ping.id, sentAt: ping.sentAt, receivedAt: now())))
+        case .pong(let pong):
+            if let roundTrip = estimator.record(pong, now: now()) {
+                eventContinuation.yield(.roundTrip(roundTrip))
+            }
+        case .bye(let bye):
+            if endReason == nil { endReason = .peerSaidBye(bye.reason) }
+        default:
+            await perform(handshake.receive(message))
+            armTimeout()
+        }
+    }
+
+    private func perform(_ actions: [ClientHandshake.Action]) async {
+        for action in actions {
+            switch action {
+            case .send(let message):
+                try? await control?.send(message)
+            case .established:
+                startPinging()
+            case .configured:
+                startVideoTimer()
+            case .fail(let reject):
+                if endReason == nil {
+                    endReason = reject.code == .timeout ? .timedOut : .rejected(reject)
+                }
+                // Ends the message loop in `run()`.
+                await connection?.close(reject.code == .timeout ? .normal : .protocolError)
+            }
+        }
+        syncState()
+    }
+
+    private func syncState() {
+        switch handshake.state {
+        case .idle, .awaitingAck, .failed: break
+        case .ready(let ack): setState(.ready(ack))
+        case .awaitingConfig(let ack): setState(.startingVideo(ack))
+        case .streaming(let ack, let config): setState(.streaming(ack, config))
+        }
+    }
+
+    // MARK: Timers
+
+    private func armTimeout() {
+        timeoutTask?.cancel()
+        timeoutTask = nil
+        guard handshake.isWaiting, endReason == nil else { return }
+        let timeout = configuration.handshakeTimeout
+        timeoutTask = Task { [weak self] in
+            do { try await Task.sleep(for: timeout) } catch { return }
+            await self?.timeoutFired()
+        }
+    }
+
+    private func timeoutFired() async {
+        guard !Task.isCancelled else { return }
+        await perform(handshake.timedOut())
+    }
+
+    private func startPinging() {
+        guard pingTask == nil else { return }
+        let interval = configuration.pingInterval
+        pingTask = Task { [weak self] in
+            while !Task.isCancelled {
+                await self?.sendPing()
+                do { try await Task.sleep(for: interval) } catch { return }
+            }
+        }
+    }
+
+    private func sendPing() async {
+        guard let control, endReason == nil else { return }
+        nextPingID &+= 1
+        try? await control.send(.ping(Ping(id: nextPingID, sentAt: now())))
+    }
+
+    // MARK: State
+
+    private func setState(_ newState: State) {
+        guard newState != state else { return }
+        state = newState
+        eventContinuation.yield(.state(newState))
+    }
+
+    private func finish(_ reason: SessionEndReason) -> SessionEndReason {
+        endReason = reason
+        setState(.ended(reason))
+        eventContinuation.finish()
+        frameContinuation.finish()
+        statsContinuation.finish()
+        return reason
+    }
+}

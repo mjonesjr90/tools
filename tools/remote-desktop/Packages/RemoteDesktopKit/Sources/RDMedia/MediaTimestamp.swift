@@ -18,3 +18,15 @@ public struct MediaTimestamp: Sendable, Hashable, Comparable {
 
 /// Tailscale's MTU. Datagrams (audio, and video if we go that way) must fit under it.
 public let tailscaleMTU = 1280
+
+#if canImport(Darwin)
+import Darwin
+
+extension MediaTimestamp {
+    /// The current time on the host clock: the same clock ScreenCaptureKit stamps frames with
+    /// (`mach_absolute_time`, which does not advance while the machine sleeps).
+    public static var hostNow: MediaTimestamp {
+        MediaTimestamp(microseconds: clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000)
+    }
+}
+#endif

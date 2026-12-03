@@ -222,3 +222,5 @@ Each milestone ends with something usable you can try on your own devices.
 | 2026-12-02 | iPhone Duo laptop mode built with `ArrangementView` `.overlay` | The system already puts secondary on top and primary below when folded like a laptop, so we don't need our own posture detection |
 | 2026-12-02 | Apple Developer Program (have it) | iOS builds go through TestFlight (no 7-day expiry); the Mac agent is signed with Developer ID and notarized; one Team ID used for both apps' signing and Keychain sharing |
 | 2026-12-02 | Custom keyboard instead of the iOS system keyboard | Needs raw Mac key codes, Cmd/Option/Fn, chords, and a layout that fits half the screen |
+| 2026-12-02 | Async `NetworkConnection<QUIC>` API; one uni stream per video frame; JSON control messages; new `RDSession` module | See [M1-DESIGN.md](M1-DESIGN.md). Verified on device: QUIC over Tailscale works and survives Wi-Fi → cellular |
+| 2026-12-02 | M1 done | iPhone Duo over Tailscale: 2034×1326 at 60 fps H.264, 20–60 ms capture-to-display, 15–40 ms RTT |
