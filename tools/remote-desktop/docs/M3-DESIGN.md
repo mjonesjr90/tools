@@ -902,3 +902,23 @@ Recorded as the steps land. **[V]** here means run in `swift test` on this Mac (
   different "devices" can connect to one listener in a test).
 - Secure Enclave keys (non-permanent) as server and client identity over QUIC: in `swift test`, skipped where
   there is no Secure Enclave **[V]**.
+
+### Step 3 — Keychain identity, self-test
+
+- `KeychainIdentityStore` implements the three paths of §2.4. Path 3 (software key as a generic password in the
+  login keychain) ran from the unsigned test binary with `RD_KEYCHAIN_TESTS=1` **[V]**: create, reload, re-issue a
+  lost certificate, delete. Paths 1 and 2 need the entitlement (Mac) or a device (iOS) and stay **[A]** until
+  go/no-go A; their test (`dataProtectionKeychainRoundTrip`) runs only where the data-protection Keychain works.
+- **A lost or mismatched certificate is re-issued for the existing key** instead of failing: new fingerprint, so
+  everything must pair again, but the store never gets stuck.
+- **`KeychainIdentityStore.isDataProtectionKeychainAvailable` (addition).** This is the `hasKeychainEntitlement`
+  of §7.1. A lookup does not show the missing entitlement (it answers "not found" either way **[V]**), only a
+  write returns `-34018`, so the probe adds and removes an empty marker item
+  (`com.malcomjones.remotedesktop.probe`).
+- If `dataProtectionKeychain: true` is passed without the entitlement, `loadOrCreate` throws
+  `.keychain(status: -34018, …)`; it does **not** fall back to the login keychain by itself (that would silently
+  move the Mac's identity). The app decides with the probe.
+- `KeyAccessibility` is the enum the design used without defining: `.whenUnlockedThisDeviceOnly`,
+  `.afterFirstUnlockThisDeviceOnly`.
+- `IdentitySelfTest.run(_ identity: DeviceIdentity, timeout:)` takes the `DeviceIdentity` (it reports the
+  protection) and returns `Report { protection, fingerprint, passed, handshakeMilliseconds, failure, summary }`.
