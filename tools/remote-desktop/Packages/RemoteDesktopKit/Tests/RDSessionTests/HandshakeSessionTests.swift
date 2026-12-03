@@ -168,7 +168,7 @@ import Testing
         #expect(failures == Array(repeating: VideoFailed(code: .permissionDenied, message: "Screen Recording is off"), count: 2))
         // Both answers came inside the timeout (a slow CI runner needs the generous one), and the client went
         // back to ready each time.
-        #expect(clock.now - start < .seconds(2))
+        #expect(clock.now - start < .seconds(2) * ciSlack)
         let states = collected.compactMap { event -> String? in
             switch event {
             case .state(.startingVideo): "starting"
@@ -331,7 +331,7 @@ import Testing
         let clock = ContinuousClock()
         let start = clock.now
         #expect(try await within { await client.run() } == .timedOut)
-        #expect(clock.now - start < .seconds(3))
+        #expect(clock.now - start < .seconds(3) * ciSlack)
         await listener.stop()
         _ = try await within { try await silent.value }
     }

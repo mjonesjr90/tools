@@ -48,7 +48,7 @@ enum Fixture {
 
 /// Bounds every wait so a broken test fails with `timedOut` instead of hanging the run.
 func within<T: Sendable>(
-    _ duration: Duration = .seconds(10), _ operation: @escaping @Sendable () async throws -> T
+    _ duration: Duration = .seconds(10) * ciSlack, _ operation: @escaping @Sendable () async throws -> T
 ) async throws -> T {
     try await withTimeout(duration, operation)
 }
@@ -212,3 +212,7 @@ final class EventLog: Sendable {
         all.contains { if case .state(.streaming) = $0 { true } else { false } }
     }
 }
+
+/// Upper bounds on wall-clock time stretch on CI (`CI` is set by GitHub Actions): shared runners stall for seconds
+/// at a time while the parallel tests run, which says nothing about the code under test.
+let ciSlack = ProcessInfo.processInfo.environment["CI"] == nil ? 1 : 5

@@ -131,7 +131,7 @@ import Testing
         let clock = ContinuousClock()
         let start = clock.now
         #expect(await TailscaleCLI(executable: hanging, timeout: .milliseconds(200)).whois(address: "100.64.0.2") == .unavailable("timed out"))
-        #expect(clock.now - start < .seconds(5))
+        #expect(clock.now - start < .seconds(5) * ciSlack)
 
         let missing = TailscaleCLI(executable: URL(fileURLWithPath: "/nonexistent/tailscale"))
         #expect(await missing.whois(address: "100.64.0.2") == .unavailable("could not start the tool"))

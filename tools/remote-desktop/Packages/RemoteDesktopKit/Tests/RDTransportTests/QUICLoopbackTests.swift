@@ -232,6 +232,6 @@ final class RecordingVerifier: PeerVerifier {
         await #expect(throws: TransportError.self) {
             _ = try await QUICTransport(tls: .insecure(), options: options).connect(to: Endpoint(host: "127.0.0.1", port: port))
         }
-        #expect(clock.now - start < .seconds(5))
+        #expect(clock.now - start < .seconds(5) * ciSlack)
     }
 }

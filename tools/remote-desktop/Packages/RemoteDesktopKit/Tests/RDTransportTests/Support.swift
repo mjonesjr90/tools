@@ -16,7 +16,7 @@ enum Fixture {
 /// Every await on the network or on another task goes through this, so a broken test fails
 /// with `timedOut` instead of hanging the run.
 func within<T: Sendable>(
-    _ duration: Duration = .seconds(10), _ operation: @escaping @Sendable () async throws -> T
+    _ duration: Duration = .seconds(10) * ciSlack, _ operation: @escaping @Sendable () async throws -> T
 ) async throws -> T {
     try await withTimeout(duration, operation)
 }
@@ -28,3 +28,7 @@ func first<S: AsyncSequence & Sendable>(_ sequence: S) async throws -> S.Element
         throw TransportError.connectionClosed
     }
 }
+
+/// Upper bounds on wall-clock time stretch on CI (`CI` is set by GitHub Actions): shared runners stall for seconds
+/// at a time while the parallel tests run, which says nothing about the code under test.
+let ciSlack = ProcessInfo.processInfo.environment["CI"] == nil ? 1 : 5

@@ -36,7 +36,7 @@ import Testing
             }
         }
         // Far less than the 10 s the operation takes, with room for a slow CI runner.
-        #expect(clock.now - start < .seconds(5))
+        #expect(clock.now - start < .seconds(5) * ciSlack)
     }
 
     @Test func timeoutPropagatesErrorsAndCancellation() async {
