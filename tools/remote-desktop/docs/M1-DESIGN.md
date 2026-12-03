@@ -612,3 +612,35 @@ Local Network and ATS behaviour; the new `Receiver.enqueueImmediately` display p
    proposed for M4 after a short test. Say so if warnings are unacceptable now.
 4. **Default frame rate and size.** The doc requests 60 fps at the phone's native pixel size. On cellular that may
    be too much before adaptive bitrate exists (M4); a 30 fps toggle on the host form is a cheap hedge.
+
+## 11. Implementation notes (steps 1–8)
+
+Steps 1–8 are implemented. Where the code differs from the sections above, the code is right and this list says how.
+
+**Network.framework behaviour found while implementing (all covered by `QUICLoopbackTests`):**
+
+- **Closing.** `NetworkConnection` has no close call. Cancelling the task that runs `inboundStreams` is what
+  cancels the connection, so `QUICConnection.close` does exactly that, and so does releasing the wrapper. This
+  replaces the §3.5 note about dropping references.
+- **Noticing the peer's close.** `inboundStreams` does not return when the peer goes away. The connection's
+  state does change to `failed`, so `onStateUpdate` is what finishes our `inboundStreams` (throwing `connectionClosed`).
+- **Cancelled reads.** Cancelling a task blocked in a stream `receive` closes only that stream, and the call
+  returns an empty "end of stream" instead of throwing. The wrapper checks for cancellation after every receive.
+- **`applicationError` needs a reason.** Setting it with a `nil` reason crashes inside Network.framework.
+- **Listener handler.** A connection outlives the `listener.run` handler, so the handler only hands it over.
+  Stopping the listener leaves existing connections open **[V]**.
+- **Verifier refusal.** A refused certificate shows up as `waiting(.tls)`; `connect` treats that as a failure
+  at once instead of waiting for the connect timeout.
+
+**API differences from the sketches above:**
+
+| Section | What changed |
+|---|---|
+| §2.4 | `Reject.Code` and `RequestKeyframe.Reason` are string-backed structs, so a value added later still decodes. `Reject.Code.timeout` is local only. `StartVideo.fps` is the client's choice (60 by default, 30 from the toggle) and `VideoConfig.fps` is what the agent actually runs. |
+| §2.5 | `ClientHandshake` can run without video: `start(hello:request:)` takes an optional request, there is a `ready` state, and `requestVideo(_:)` asks later. `AgentHandshake` has a `startingVideo` state between `startVideo` and `videoStarted` / `videoFailed`. Both have `timedOut()`. |
+| §3.2 | `TransportError` is the one error type. Added `withTimeout`, which returns on time even if the operation ignores cancellation. `InMemoryTransport` injects datagram loss; per-stream delay is added with the reorder tests in step 14. |
+| §3.3 | Service class is not set yet. Keep-alive is 5 s. |
+| §3.4 | `peerFingerprint` is read from the connection's TLS metadata. It is `nil` on the agent until clients present certificates (M3). |
+| §5.1 | `ClientSession(transport:endpoint:configuration:)` and `AgentSession(connection:configuration:source:isBusy:)`. `run()` does not throw; it returns a `SessionEndReason`. `VideoSource` has `start`, `requestKeyframe` and `stop` only; the frame stream and `FrameGate` join it in step 14. |
+| §6.2 | The fixture identity is copied into the three test targets that need it. Root `.gitignore` has a narrow exception for `Tests/**/Fixtures/*.p12`. |
+
