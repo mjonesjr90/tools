@@ -1,0 +1,23 @@
+{
+  "Node": {
+    "ID": 1111111111111111,
+    "StableID": "nEXAMPLEphone11CNTRL",
+    "Name": "example-phone.tail0000.ts.net.",
+    "User": 4242424242424242,
+    "Key": "nodekey:0000000000000000000000000000000000000000000000000000000000000000",
+    "Addresses": ["100.64.0.2/32", "fd7a:115c:a1e0::2/128"],
+    "AllowedIPs": ["100.64.0.2/32", "fd7a:115c:a1e0::2/128"],
+    "Hostinfo": {"OS": "iOS", "Hostname": "Example Phone"},
+    "Created": "2026-01-01T00:00:00Z",
+    "MachineAuthorized": true,
+    "ComputedName": "example-phone",
+    "ComputedNameWithHost": "example-phone"
+  },
+  "UserProfile": {
+    "ID": 4242424242424242,
+    "LoginName": "someone@example.com",
+    "DisplayName": "Some One",
+    "ProfilePicURL": ""
+  },
+  "CapMap": {}
+}

@@ -1007,3 +1007,18 @@ Recorded as the steps land. **[V]** here means run in `swift test` on this Mac (
   agent's `addresses`, then the host name; its `id` is the agent's ID, or the fingerprint hex if the agent sent
   none.
 - Pair, then a normal session on the same QUIC listener with the window closed: **[V]**.
+
+### Step 11 — Tailscale whois
+
+- `TailscaleJSON` reads only `Node.StableID`, `Node.ComputedName` (else `Node.Name`), `Node.User`, `Node.Tags`,
+  and `Self.UserID`, `Self.TailscaleIPs`, `Self.DNSName`, `BackendState`. Key names checked against Tailscale
+  1.104.5 on this Mac **[V]**; fixtures are made-up data. `Tags` is absent for an untagged node **[V]**.
+- `TailscaleCLI` **[V with `RD_TAILSCALE_TESTS=1` against the installed Tailscale]**: this Mac's own address
+  returns its own user, an unused address returns `.notFound` ("peer not found" on stderr, exit 1). Everything
+  else in `swift test` runs against a stand-in shell script: timeout, a failing tool, unparsable output, a
+  missing tool.
+- Only an IP literal is ever passed to the tool. `.peer` and `.notFound` are cached for 60 s per address and
+  `status()` for 60 s; `.unavailable` is never cached. The initializer also takes `timeout:` (2 s) and
+  `cacheLifetime:`. `TailscaleCLI.executable` is `nil` when no tool was found (the menu's warning line can say so).
+- A consequence of the cache: after the owner removes a device from the tailnet, a paired device is still
+  admitted on whois grounds for up to 60 s (it also still needs its paired certificate and a route).
