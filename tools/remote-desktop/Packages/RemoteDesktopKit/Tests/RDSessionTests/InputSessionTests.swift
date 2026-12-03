@@ -108,8 +108,9 @@ import Testing
             rig.client.sendInput(.moveRelative(dx: 1, dy: 0))
             rig.client.sendInput(.key(key, .up))
         }
+        // Sequence numbers are assigned as events leave the outbox, so "all applied" has two parts.
         try await eventually { [client = rig.client, log = rig.log] in
-            client.inputSeq > 0 && log.cursors.last?.ackSeq == client.inputSeq
+            !client.hasPendingInput && log.cursors.last?.ackSeq == client.inputSeq
         }
         let posted = rig.sink.events
         var expectedKeys: [InjectedEvent] = []

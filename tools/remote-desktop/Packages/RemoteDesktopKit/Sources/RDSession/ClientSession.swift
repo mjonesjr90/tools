@@ -220,7 +220,15 @@ public actor ClientSession {
 
     /// The `seq` of the newest input event handed to the transport (0 before the first). Compare
     /// with `CursorReport.ackSeq` to see how far behind the agent is.
+    ///
+    /// Sequence numbers are assigned when events leave the outbox, after merging, so right after
+    /// `sendInput` this may not cover the new event yet: check `hasPendingInput` too.
     public nonisolated var inputSeq: UInt32 { input.withLock { $0.outbox.lastSeq } }
+
+    /// True while events are waiting for the sender and have no sequence number yet. Everything
+    /// sent so far has been applied by the agent once this is false and a `CursorReport.ackSeq`
+    /// has reached `inputSeq`.
+    public nonisolated var hasPendingInput: Bool { input.withLock { !$0.outbox.isEmpty } }
 
     /// Asks for video, or changes the request, on an established session.
     public func requestVideo(_ request: StartVideo) async {
