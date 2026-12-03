@@ -30,6 +30,8 @@ public actor AgentSession {
         public var inputWatchdogTimeout: Duration
         /// How often the input sink's `status` is checked for changes to tell the viewer about.
         public var inputStatusPollInterval: Duration
+        /// How often `agentStats` is published while video is streaming.
+        public var statsInterval: Duration = .seconds(1)
 
         public init(
             agentName: String, capabilities: Capabilities, sessionID: String = UUID().uuidString,
@@ -62,9 +64,16 @@ public actor AgentSession {
     /// Session events, in order. **Single consumer.** Finishes when the session ends.
     public nonisolated let events: AsyncStream<Event>
 
+    /// What the agent's side of the video link is doing (M4): published every
+    /// `Configuration.statsInterval` while video is streaming, for the menu and the log. Only the
+    /// latest value is kept for a slow consumer. **Single consumer.** Finishes when the session ends.
+    public nonisolated let agentStats: AsyncStream<AgentStats>
+
     /// The viewer's hello, once the handshake has succeeded.
     public private(set) var client: Hello?
     public private(set) var endReason: SessionEndReason?
+    /// How long this session took to get going, from the start of `run()`.
+    public private(set) var timeline = ConnectTimeline()
     /// The certificate fingerprint the viewer presented, if any.
     public nonisolated var peerFingerprintHex: String? { connection.peerFingerprint?.hex }
 
@@ -76,6 +85,14 @@ public actor AgentSession {
     private let isBusy: @Sendable () -> Bool
     private let now: @Sendable () -> UInt64
     private let eventContinuation: AsyncStream<Event>.Continuation
+    private let agentStatsContinuation: AsyncStream<AgentStats>.Continuation
+    private var runStartedAt: ContinuousClock.Instant?
+    private var meter = VideoMeter()
+    /// The gate of the running video start, and the counts of the gates before it: the totals
+    /// in `AgentStats` cover the whole session.
+    private var gate: FrameGate?
+    private var earlierGates = FrameGate.Counters()
+    private var statsTask: Task<Void, Never>?
 
     private var handshake: AgentHandshake
     private var control: FramedStream?
@@ -130,12 +147,15 @@ public actor AgentSession {
                 agentName: configuration.agentName, capabilities: capabilities,
                 sessionID: configuration.sessionID))
         (events, eventContinuation) = AsyncStream.makeStream()
+        (agentStats, agentStatsContinuation) = AsyncStream.makeStream(bufferingPolicy: .bufferingNewest(1))
     }
 
     /// Serves the connection until it ends. Call once.
     public func run() async -> SessionEndReason {
         guard !started else { return endReason ?? .stopped }
         started = true
+        runStartedAt = .now
+        timeline.connectedMs = 0
         if endReason == nil {
             armHelloTimeout()
             do {
@@ -152,6 +172,7 @@ public actor AgentSession {
         timeoutTask?.cancel()
         graceTask?.cancel()
         inputStatusTask?.cancel()
+        statsTask?.cancel()
         await connection.close(.normal)
         // Closing ends every stream, so these finish promptly. Waiting (rather than cancelling)
         // lets the control stream process a goodbye that was already received.
@@ -169,6 +190,7 @@ public actor AgentSession {
         endReason = reason
         eventContinuation.yield(.ended(reason))
         eventContinuation.finish()
+        agentStatsContinuation.finish()
         return reason
     }
 
@@ -269,6 +291,7 @@ public actor AgentSession {
                 try? await control?.send(message)
             case .established(let hello, let version):
                 timeoutTask?.cancel()
+                mark(\.establishedMs)
                 client = hello
                 eventContinuation.yield(.established(hello, version: version))
                 if inputNegotiated {
@@ -345,8 +368,12 @@ public actor AgentSession {
             if case .ready = handshake.state { return }
             // The configuration goes out before the first frame it describes.
             inputReceiver?.setVideo(displayID: video.config.displayID, epoch: video.config.epoch)
+            if let old = self.gate { earlierGates.add(old.counters) }
+            self.gate = gate
             await perform(handshake.videoStarted(video.config))
+            mark(\.configuredMs)
             eventContinuation.yield(.videoStarted(video.config))
+            startStatsLoop()
             let previous = videoTask
             previous?.cancel()
             videoTask = Task {
@@ -367,7 +394,16 @@ public actor AgentSession {
     /// payload, FIN. Frames are sent one after another, so a slow network backs up into the gate
     /// and the source skips captures instead of queueing them.
     private func sendFrames(of video: VideoStream, gate: FrameGate) async {
-        for await var frame in video.frames {
+        // Frames are taken from the source as they leave the encoder and given their time there,
+        // whatever the sender below is waiting on. Without this a frame that queued behind a slow
+        // send would look as if it had only just been encoded.
+        let (ready, readyContinuation) = AsyncStream<(EncodedFrame, ContinuousClock.Instant)>.makeStream()
+        let pump = Task {
+            for await frame in video.frames { readyContinuation.yield((frame, .now)) }
+            readyContinuation.finish()
+        }
+        defer { pump.cancel() }
+        for await (var frame, readyAt) in ready {
             defer { gate.leave() }
             if Task.isCancelled || endReason != nil { break }
             frame.streamID = video.config.streamID
@@ -380,14 +416,49 @@ public actor AgentSession {
                 continue
             }
             nextFrameID &+= 1
+            meter.sending(readyAt: readyAt)
             do {
                 let stream = try await connection.openStream(.unidirectional)
                 try await stream.send(Data([StreamKind.video.rawValue]) + encoded, endOfStream: true)
             } catch {
+                meter.sent(bytes: 0, readyAt: readyAt, now: .now)
                 // The connection is going away; `run()` notices on its own.
                 break
             }
+            meter.sent(bytes: encoded.count + 1, readyAt: readyAt, now: .now)
+            mark(\.firstFrameMs)
         }
+    }
+
+    // MARK: Measurement
+
+    /// Records the first time a point of the timeline is reached.
+    private func mark(_ point: WritableKeyPath<ConnectTimeline, Double?>) {
+        guard timeline[keyPath: point] == nil, let runStartedAt else { return }
+        timeline[keyPath: point] = (ContinuousClock.now - runStartedAt).milliseconds
+    }
+
+    private func startStatsLoop() {
+        guard statsTask == nil else { return }
+        let interval = configuration.statsInterval
+        statsTask = Task { [weak self] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: interval) } catch { return }
+                await self?.publishStats()
+            }
+        }
+    }
+
+    private func publishStats() {
+        guard endReason == nil, case .streaming(_, let config) = handshake.state else { return }
+        let second = meter.lastSecond(now: .now)
+        var counters = earlierGates
+        if let gate { counters.add(gate.counters) }
+        agentStatsContinuation.yield(
+            AgentStats(
+                targetBitrate: config.bitrate, sentBitrate: second.bitrate, encodedFps: second.fps, targetFps: config.fps,
+                framesSkipped: counters.refused, framesDroppedByEncoder: counters.abandoned,
+                sendDelayMs: second.worstDelayMs, scale: 1, path: .unknown, state: "fixed"))
     }
 
     /// Records the failure and closes: immediately for a timeout, otherwise after a short grace
@@ -446,5 +517,13 @@ public actor AgentSession {
     private func helloTimeoutFired() async {
         guard !Task.isCancelled else { return }
         await perform(handshake.timedOut())
+    }
+}
+
+extension FrameGate.Counters {
+    mutating func add(_ other: FrameGate.Counters) {
+        entered += other.entered
+        refused += other.refused
+        abandoned += other.abandoned
     }
 }

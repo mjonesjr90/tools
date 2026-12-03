@@ -20,8 +20,15 @@ enum Samples {
         capabilities: Capabilities(maxVideoWidth: 2868, maxVideoHeight: 1320, maxFps: 60, features: ["datagrams", "input"]))
 
     static func agent(
-        handshakeTimeout: Duration = .seconds(5), inputWatchdogTimeout: Duration = .seconds(3)
+        handshakeTimeout: Duration = .seconds(5), inputWatchdogTimeout: Duration = .seconds(3),
+        statsInterval: Duration = .seconds(1)
     ) -> AgentSession.Configuration {
+        var configuration = base(handshakeTimeout: handshakeTimeout, inputWatchdogTimeout: inputWatchdogTimeout)
+        configuration.statsInterval = statsInterval
+        return configuration
+    }
+
+    private static func base(handshakeTimeout: Duration, inputWatchdogTimeout: Duration) -> AgentSession.Configuration {
         AgentSession.Configuration(
             agentName: "Test Mac", capabilities: capabilities, sessionID: "s-1", handshakeTimeout: handshakeTimeout,
             rejectGrace: .milliseconds(200), inputWatchdogTimeout: inputWatchdogTimeout,

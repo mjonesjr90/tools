@@ -103,6 +103,9 @@ public actor ClientSession {
     /// The endpoint the session is connected through, once it is. With several endpoints the app
     /// can remember which one worked.
     public private(set) var connectedEndpoint: Endpoint?
+    /// How long this session took to get going, from the start of `run()` (M4).
+    public private(set) var timeline = ConnectTimeline()
+    private var runStartedAt: ContinuousClock.Instant?
 
     private let transport: any Transport
     private let endpoints: [Endpoint]
@@ -175,6 +178,7 @@ public actor ClientSession {
     public func run() async -> SessionEndReason {
         guard case .idle = state else { return endReason ?? .stopped }
         if stopRequested { return finish(.stopped) }
+        runStartedAt = .now
         setState(.connecting)
 
         var attempt: (any TransportConnection)?
@@ -200,6 +204,7 @@ public actor ClientSession {
             return finish(endReason ?? failure)
         }
         self.connection = connection
+        mark(\.connectedMs)
         let connectedAt = ContinuousClock.now
         if stopRequested {
             await connection.close(.normal)
@@ -382,6 +387,7 @@ public actor ClientSession {
                     overflowDropped += 1
                 } else {
                     counters.lastFrameID = frame.frameID
+                    mark(\.firstFrameMs)
                 }
             case .requestKeyframe:
                 needsKeyframe = true
@@ -498,9 +504,11 @@ public actor ClientSession {
             case .send(let message):
                 try? await control?.send(message)
             case .established(let ack):
+                mark(\.establishedMs)
                 startPinging()
                 startInput(agent: ack.capabilities)
             case .configured:
+                mark(\.configuredMs)
                 startVideoTimer()
             case .videoFailed(let failure):
                 // The state change (back to ready) is published first, so a consumer that resets
@@ -560,6 +568,12 @@ public actor ClientSession {
         guard let control, endReason == nil else { return }
         nextPingID &+= 1
         try? await control.send(.ping(Ping(id: nextPingID, sentAt: now())))
+    }
+
+    /// Records the first time a point of the timeline is reached.
+    private func mark(_ point: WritableKeyPath<ConnectTimeline, Double?>) {
+        guard timeline[keyPath: point] == nil, let runStartedAt else { return }
+        timeline[keyPath: point] = (ContinuousClock.now - runStartedAt).milliseconds
     }
 
     // MARK: State

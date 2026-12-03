@@ -816,3 +816,17 @@ archive changes; they are not part of these steps.
 - `StartVideo.cursorInVideo` / `.cursorLocal` name the two `cursor` values.
 - The HEVC branches of `SampleBufferFactory.makeFormatDescription` and `EncodedFrame(encoderOutput:codec:)`
   came with `VideoCodec.hevc` (the switches must be exhaustive); step 3 adds the encoder and the tests.
+
+**Step 2 (measurement).**
+
+- `FrameGate.leave(abandoned: Bool = false)` is one method with a default, so `leave()` keeps compiling. The
+  Mac source must pass `true` where the encoder dropped or failed a frame (step 6); until then
+  `framesDroppedByEncoder` stays 0.
+- Send delay is measured exactly as §4.1 says. `AgentSession.sendFrames` reads the source's frames on a small
+  pump task that stamps each one as it leaves the encoder, so a frame that queued behind a slow send is not
+  taken for a fresh one. A send that has not returned yet counts with its age (`VideoMeter`, internal).
+- `AgentSession.Configuration.statsInterval` (1 s) sets the `agentStats` rate. Until step 5 the stats say
+  `state: "fixed"`, `scale: 1`, `path: unknown` and the target from the `VideoConfig`.
+- `ConnectTimeline` is a property on both sessions (`timeline`, actor-isolated). Each point is recorded once
+  per session; the agent's `connectedMs` is 0 by definition (its session starts with an accepted connection).
+  A resume after `stopVideo` is not timed separately yet.
