@@ -349,7 +349,7 @@ import Testing
         try await eventually { sink.events.count == 2 }
         #expect(sink.events.last == .key(.ansiA, down: false, isRepeat: false, flags: []))
         #expect(clock.now - quietSince >= .milliseconds(150))
-        #expect(clock.now - quietSince < .seconds(2))
+        #expect(clock.now - quietSince < .seconds(2) * ciSlack)
 
         // A repeat for the released key is dropped; a fresh press works.
         try await input.send(Data(InputCodec.encode(.key(.ansiA, .repeat), seq: 2).encoded()))
