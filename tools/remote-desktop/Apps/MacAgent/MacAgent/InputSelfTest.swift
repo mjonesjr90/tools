@@ -3,7 +3,7 @@ import CoreGraphics
 import Foundation
 import RDInput
 import RDProtocol
-import RDSecurity
+@_spi(Insecure) import RDSecurity
 import RDSession
 import RDTransport
 import Synchronization

@@ -4,7 +4,7 @@ import AppKit
 import Foundation
 import OSLog
 import RDProtocol
-import RDSecurity
+@_spi(Insecure) import RDSecurity
 import RDSession
 import RDTransport
 

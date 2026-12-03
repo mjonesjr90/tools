@@ -2,6 +2,7 @@
 import AVFoundation
 import RDMedia
 import RDProtocol
+@_spi(Insecure) import RDSecurity
 import RDSession
 import RDTransport
 import SwiftUI
