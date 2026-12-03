@@ -21,6 +21,12 @@ struct MacAgentApp: App {
         if LoopbackSelfTest.isRequested {
             Task { await LoopbackSelfTest.run() }
         }
+        if let mode = InputSelfTest.requestedMode {
+            Task {
+                try? await Task.sleep(for: .seconds(1))
+                await InputSelfTest.run(mode)
+            }
+        }
         #endif
     }
 

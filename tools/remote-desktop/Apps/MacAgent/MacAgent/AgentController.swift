@@ -1,5 +1,6 @@
 import Carbon.HIToolbox
 import CoreGraphics
+import AppKit
 import Foundation
 import OSLog
 import RDProtocol
@@ -15,6 +16,8 @@ actor AgentController {
     private var acceptTask: Task<Void, Never>?
     private var session: AgentSession?
     private var statusTask: Task<Void, Never>?
+    /// One for the app's lifetime (M2-DESIGN §3.2). Starts disabled; `refreshInputStatus` keeps its status current.
+    private let inputSink = CGEventSink()
 
     init(model: AgentModel) {
         self.model = model
@@ -90,6 +93,7 @@ actor AgentController {
                 agentName: Host.current().localizedName ?? "Mac",
                 capabilities: Capabilities(maxVideoWidth: 3840, maxVideoHeight: 2160)),
             source: busy ? nil : ScreenVideoSource(),
+            inputSink: busy ? nil : inputSink,
             isBusy: { busy })
         if !busy { self.session = session }
 
@@ -124,6 +128,9 @@ actor AgentController {
             await update { $0.lastEvent = "Streaming \(config.width)×\(config.height) at \(config.fps) fps" }
         case .videoFailed(let message) where !busy:
             await update { $0.lastEvent = "Video failed: \(message)" }
+        case .ended(let reason) where !busy:
+            let applied = session?.inputEventsApplied ?? 0
+            await update { $0.lastEvent = "Session ended: \(reason) · \(applied) input events" }
         case .stats(let stats) where !busy:
             await update {
                 $0.stats = String(format: "%.0f ms latency · %.0f ms RTT · %llu frames", stats.latencyMs, stats.rttMs, stats.framesDisplayed)
@@ -141,13 +148,20 @@ actor AgentController {
         let secureInput = IsSecureEventInputEnabled()
         let locked = Self.isScreenLocked()
         let model = self.model
-        await MainActor.run {
+        let (granted, allowControl, doubleClickMs) = await MainActor.run {
             let granted = AccessibilityPermission.isGranted
             if model.accessibilityGranted != granted { model.accessibilityGranted = granted }
             if model.secureInput != secureInput { model.secureInput = secureInput }
             if model.screenLocked != locked { model.screenLocked = locked }
             let screen = ScreenRecordingPermission.isGranted
             if model.screenRecordingGranted != screen { model.screenRecordingGranted = screen }
+            return (granted, model.allowControl, Int(NSEvent.doubleClickInterval * 1000))
+        }
+        let before = inputSink.status
+        inputSink.updateStatus(accessibilityGranted: granted, allowControl: allowControl, secureInput: secureInput,
+                               locked: locked, doubleClickMs: doubleClickMs)
+        if inputSink.status != before, let session {
+            await session.refreshInputStatus()
         }
     }
 
