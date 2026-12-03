@@ -72,6 +72,9 @@ public actor AgentSession {
     private var streamTasks: [Task<Void, Never>] = []
     private var timeoutTask: Task<Void, Never>?
     private var graceTask: Task<Void, Never>?
+    private var videoTask: Task<Void, Never>?
+    /// Frame IDs count up from 0 for the whole session, across video restarts.
+    private var nextFrameID: UInt32 = 0
 
     /// - Parameters:
     ///   - source: Where video comes from. `nil` runs the control channel only.
@@ -118,7 +121,10 @@ public actor AgentSession {
         // Closing ends every stream, so these finish promptly. Waiting (rather than cancelling)
         // lets the control stream process a goodbye that was already received.
         for task in streamTasks { await task.value }
+        videoTask?.cancel()
         await source?.stop()
+        // The connection is closed and the source has finished its stream, so this ends promptly.
+        await videoTask?.value
         let reason = endReason ?? .connectionLost
         endReason = reason
         eventContinuation.yield(.ended(reason))
@@ -207,12 +213,48 @@ public actor AgentSession {
             return
         }
         do {
-            let config = try await source.start(request)
-            await perform(handshake.videoStarted(config))
-            eventContinuation.yield(.videoStarted(config))
+            let gate = FrameGate()
+            let video = try await source.start(request, gate: gate)
+            // The configuration goes out before the first frame it describes.
+            await perform(handshake.videoStarted(video.config))
+            eventContinuation.yield(.videoStarted(video.config))
+            let previous = videoTask
+            previous?.cancel()
+            videoTask = Task {
+                // Never two senders at once: frame IDs must go out in order.
+                await previous?.value
+                await self.sendFrames(of: video, gate: gate)
+            }
         } catch {
             _ = handshake.videoFailed()
             eventContinuation.yield(.videoFailed(String(describing: error)))
+        }
+    }
+
+    /// Sends each frame on its own unidirectional stream: kind byte, header, parameter sets,
+    /// payload, FIN. Frames are sent one after another, so a slow network backs up into the gate
+    /// and the source skips captures instead of queueing them.
+    private func sendFrames(of video: VideoStream, gate: FrameGate) async {
+        for await var frame in video.frames {
+            defer { gate.leave() }
+            if Task.isCancelled || endReason != nil { break }
+            frame.streamID = video.config.streamID
+            frame.epoch = video.config.epoch
+            frame.frameID = nextFrameID
+            guard let encoded = try? VideoFrameCoding.encode(frame), encoded.count <= VideoFrameCoding.maxFrameSize
+            else {
+                // Unsendable (absurdly large). Later frames depend on it, so start over.
+                await source?.requestKeyframe(RequestKeyframe(streamID: video.config.streamID, reason: .gap))
+                continue
+            }
+            nextFrameID &+= 1
+            do {
+                let stream = try await connection.openStream(.unidirectional)
+                try await stream.send(Data([StreamKind.video.rawValue]) + encoded, endOfStream: true)
+            } catch {
+                // The connection is going away; `run()` notices on its own.
+                break
+            }
         }
     }
 

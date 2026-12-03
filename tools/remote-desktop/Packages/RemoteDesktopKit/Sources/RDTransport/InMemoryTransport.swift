@@ -9,10 +9,18 @@ public final class InMemoryTransport: Transport {
         public var maxDatagramPayload: Int
         /// Return true to drop a datagram, to simulate loss. Called for every datagram sent.
         public var dropDatagram: (@Sendable (Data) -> Bool)?
+        /// Return a delay to make the peer learn about a stream late, to simulate streams
+        /// overtaking each other. Called with the ID of every stream opened (client-opened
+        /// streams are 0, 4, 8, …; listener-side ones are 1, 5, 9, …).
+        public var streamDelay: (@Sendable (UInt64) -> Duration?)?
 
-        public init(maxDatagramPayload: Int = defaultMaxDatagramPayload, dropDatagram: (@Sendable (Data) -> Bool)? = nil) {
+        public init(
+            maxDatagramPayload: Int = defaultMaxDatagramPayload, dropDatagram: (@Sendable (Data) -> Bool)? = nil,
+            streamDelay: (@Sendable (UInt64) -> Duration?)? = nil
+        ) {
             self.maxDatagramPayload = maxDatagramPayload
             self.dropDatagram = dropDatagram
+            self.streamDelay = streamDelay
         }
     }
 
@@ -149,8 +157,17 @@ private final class InMemoryConnection: TransportConnection {
             state.pipes.append(contentsOf: pipes)
             return true
         }
-        if open { streamContinuation.yield(stream) }
-        return open
+        guard open else { return false }
+        if let delay = options.streamDelay?(stream.id) {
+            let continuation = streamContinuation
+            Task {
+                try? await Task.sleep(for: delay)
+                continuation.yield(stream)
+            }
+        } else {
+            streamContinuation.yield(stream)
+        }
+        return true
     }
 
     func sendDatagram(_ data: Data) async throws {

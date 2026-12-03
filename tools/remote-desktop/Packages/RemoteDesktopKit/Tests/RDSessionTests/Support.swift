@@ -1,4 +1,5 @@
 import Foundation
+import RDMedia
 import RDProtocol
 import RDSecurity
 import RDTransport
@@ -55,13 +56,17 @@ func firstEvent<Event: Sendable, T: Sendable>(
     }
 }
 
-/// A video source that records what it was asked to do.
+/// A video source that records what it was asked to do and emits the frames a test gives it.
 actor FakeVideoSource: VideoSource {
     private(set) var startRequests: [StartVideo] = []
     private(set) var keyframeRequests: [RequestKeyframe] = []
     private(set) var stopCount = 0
+    private(set) var gates: [FrameGate] = []
+    /// The most frames ever inside the current gate at once, sampled at each emit.
+    private(set) var peakInFlight = 0
     private let failStart: Bool
     private let (keyframeSignal, keyframeContinuation) = AsyncStream<RequestKeyframe>.makeStream()
+    private var frameContinuation: AsyncStream<EncodedFrame>.Continuation?
 
     struct StartFailed: Error {}
 
@@ -71,12 +76,17 @@ actor FakeVideoSource: VideoSource {
 
     nonisolated var keyframes: AsyncStream<RequestKeyframe> { keyframeSignal }
 
-    func start(_ request: StartVideo) async throws -> VideoConfig {
+    func start(_ request: StartVideo, gate: FrameGate) async throws -> VideoStream {
         startRequests.append(request)
         if failStart { throw StartFailed() }
-        return VideoConfig(
+        frameContinuation?.finish()
+        let (frames, continuation) = AsyncStream<EncodedFrame>.makeStream()
+        frameContinuation = continuation
+        gates.append(gate)
+        let config = VideoConfig(
             epoch: UInt8(startRequests.count - 1), width: request.maxWidth, height: request.maxHeight,
             fps: request.fps, bitrate: 8_000_000, displayID: request.displayID ?? 1)
+        return VideoStream(config: config, frames: frames)
     }
 
     func requestKeyframe(_ request: RequestKeyframe) async {
@@ -86,6 +96,46 @@ actor FakeVideoSource: VideoSource {
 
     func stop() async {
         stopCount += 1
+        frameContinuation?.finish()
+        frameContinuation = nil
+    }
+
+    /// Emits one frame the way a real source does: through the gate, or not at all.
+    /// - Returns: False if the gate was full and the frame was skipped.
+    @discardableResult
+    func emit(_ frame: EncodedFrame) -> Bool {
+        guard let gate = gates.last, let frameContinuation, gate.tryEnter() else { return false }
+        peakInFlight = max(peakInFlight, gate.inFlight)
+        frameContinuation.yield(frame)
+        return true
+    }
+
+    /// Emits `frame`, waiting for room in the gate.
+    func emitWhenPossible(_ frame: EncodedFrame) async throws {
+        while !emit(frame) {
+            try await Task.sleep(for: .milliseconds(1))
+        }
+    }
+}
+
+/// A frame as a source produces it: no stream, epoch or frame ID yet. `index` only varies the content.
+func sourceFrame(_ index: Int, keyframe: Bool = false, payloadSize: Int = 64) -> EncodedFrame {
+    var payload = Data(repeating: UInt8(truncatingIfNeeded: index), count: max(payloadSize, 8))
+    payload[0] = keyframe ? 0x65 : 0x41
+    return EncodedFrame(
+        captureTimestamp: MediaTimestamp(microseconds: 5_000_000 + UInt64(index) * 16_667), isKeyframe: keyframe,
+        parameterSets: keyframe ? [Data([0x67, 1, 2, 3]), Data([0x68, 4])] : [], payload: payload)
+}
+
+/// Reads `count` frames from a client session's frame stream.
+func collectFrames(_ count: Int, from frames: AsyncStream<EncodedFrame>) async throws -> [EncodedFrame] {
+    try await within {
+        var result: [EncodedFrame] = []
+        for await frame in frames {
+            result.append(frame)
+            if result.count == count { break }
+        }
+        return result
     }
 }
 

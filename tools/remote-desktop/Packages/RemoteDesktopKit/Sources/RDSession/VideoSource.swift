@@ -1,14 +1,36 @@
+import RDMedia
 import RDProtocol
+
+/// What a `VideoSource` hands back when it starts: the configuration it chose and its frames.
+public struct VideoStream: Sendable {
+    /// What the source will actually produce. The session sends this to the viewer.
+    public var config: VideoConfig
+    /// Encoded frames in encode order, starting with a keyframe. The session reads this stream
+    /// and sends each frame; it stamps `streamID`, `epoch` and `frameID` itself, so the source
+    /// can leave those at their defaults. Finish the stream when capture stops.
+    public var frames: AsyncStream<EncodedFrame>
+
+    public init(config: VideoConfig, frames: AsyncStream<EncodedFrame>) {
+        self.config = config
+        self.frames = frames
+    }
+}
 
 /// Where the agent's video comes from. The Mac app implements this with ScreenCaptureKit and the
 /// encoder; tests use a fake.
 ///
-/// M1 step 8 covers the control plane only. Step 14 extends this protocol with the encoded-frame
-/// stream and the backpressure gate (docs/M1-DESIGN.md §5.1).
+/// Backpressure contract (docs/M1-DESIGN.md §5.1): before encoding a captured frame the source
+/// calls `gate.tryEnter()` and **skips the frame** if that returns false. For every frame it then
+/// yields into `VideoStream.frames`, the session calls `gate.leave()` once the frame has been
+/// sent. If the source enters the gate but ends up yielding nothing (the encoder dropped the
+/// frame or failed), the source calls `gate.leave()` itself.
 public protocol VideoSource: Sendable {
-    /// Starts capturing for `request`, or reconfigures a running capture.
-    /// - Returns: What the source will actually produce.
-    func start(_ request: StartVideo) async throws -> VideoConfig
+    /// Starts capturing for `request`, or reconfigures a running capture. When called again the
+    /// source finishes the previous `VideoStream.frames` and starts a new one with a keyframe,
+    /// and bumps `VideoConfig.epoch`.
+    /// - Parameter gate: The backpressure gate for this start. Each call gets a fresh one; stop
+    ///   using the previous gate.
+    func start(_ request: StartVideo, gate: FrameGate) async throws -> VideoStream
     /// The client lost sync; make the next frame a keyframe.
     func requestKeyframe(_ request: RequestKeyframe) async
     /// The session ended. Safe to call when not started.
