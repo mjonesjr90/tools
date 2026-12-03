@@ -128,7 +128,8 @@ if [[ -z "$app" ]]; then
     say "building MacAgent (Debug)"
     derived="$ROOT/build/deploy-agent"
     xcodebuild -quiet -project "$ROOT/Apps/MacAgent/MacAgent.xcodeproj" -scheme MacAgent \
-        -configuration Debug -derivedDataPath "$derived" build >/dev/null
+        -configuration Debug -destination "platform=macOS,arch=$(uname -m)" -derivedDataPath "$derived" build >/dev/null 2>&1 \
+        || die "the build failed; run xcodebuild yourself to see why"
     app="$derived/Build/Products/Debug/MacAgent.app"
 fi
 [[ -d "$app" ]] || die "no app at $app"
