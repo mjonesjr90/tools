@@ -19,7 +19,7 @@ public enum PeerClass: Sendable, Equatable {
     case unknown
 }
 
-public enum PairingFailure: String, Error, Sendable, Equatable {
+public enum PairingFailure: String, Error, Sendable, Equatable, Codable {
     case badToken
     /// The window's time ran out between the TLS handshake and the request.
     case expired

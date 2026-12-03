@@ -1022,3 +1022,28 @@ Recorded as the steps land. **[V]** here means run in `swift test` on this Mac (
   `cacheLifetime:`. `TailscaleCLI.executable` is `nil` when no tool was found (the menu's warning line can say so).
 - A consequence of the cache: after the owner removes a device from the tailnet, a paired device is still
   admitted on whois grounds for up to 60 s (it also still needs its paired certificate and a route).
+
+### Step 12 — admission, connection log
+
+- `AgentAdmission.admit` checks in the order of §4.3; every row is a test, including §5.3's table (whois answer ×
+  mode). It classifies **twice**: once before asking Tailscale (so a stranger never causes a process to start)
+  and once after (so a revoke during the wait wins).
+- A tagged node is refused as `whoisDifferentUser`. A missing `status()` (no own user to compare with), a missing
+  whois provider and a `nil` remote address all count as "cannot ask".
+- Additions:
+  - `WhoisMode` (`off | enforceWhenAvailable | required`) is `Codable`, for `UserDefaults`.
+  - `AgentAdmission.setPolicy(_:)` (the Q2 switch changes the mode at run time) and `policy`.
+  - `AgentAdmission.identityCheckUnavailable`: true after an admission that could not ask; the menu's warning line.
+  - **Pairing slots.** "At most 2 unpaired connections" needs to know when one ends, so a `.pairing` admission
+    takes a slot and `pairingEnded()` frees it. `AgentAdmission.pair(_:agent:node:)` runs the `PairingResponder`
+    and frees the slot; the app should use that.
+  - `AdmissionPolicy.loopback` (`requireTailscaleSource: false, allowLocalPeers: true, whois: .off`) for step 19's
+    self-tests and loopback viewer.
+- `ConnectionLog.recent` is `[ConnectionLog.Entry]` (`date`, `event`; `Codable`) instead of a tuple array, and
+  `ConnectionLog.entries(in:)` reads a file back. One line per event: `{"date":"<ISO 8601>","event":{…}}`.
+  File mode 0600 from creation, one rotation to `connections.log.1` **[V]**.
+- "Refused handshakes at most once a minute" is `ConnectionLog.noteRefusedHandshake(address:)`: the first is
+  written at once, the rest of that minute become one `refusedHandshakes(count:lastAddress:)` line. Feed it from
+  `ListenerSupervisor.refusedHandshakes`.
+- `ConnectionEvent` strings (`device`, `reason`, `node`) are free text chosen by the app. The type keeps tokens
+  and content out only as long as the app passes names and reasons there, never a pairing code.
