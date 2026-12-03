@@ -1,7 +1,9 @@
 import Foundation
+import RDInput
 import RDMedia
 import RDProtocol
 import RDTransport
+import Synchronization
 
 /// The viewer's side of a session: connects, runs the handshake, keeps measuring round-trip time,
 /// and receives video, handing frames out in order.
@@ -65,6 +67,11 @@ public actor ClientSession {
         /// The agent could not start video (it says why). The session stays connected in `.ready`;
         /// call `requestVideo` to try again.
         case videoFailed(VideoFailed)
+        /// Whether the agent can inject input (and why not). Sent once after the handshake when
+        /// both sides list the `"input"` feature, and again whenever it changes.
+        case inputStatus(InputStatus)
+        /// Where the Mac's pointer is, and the `seq` of the last input event the agent applied.
+        case cursor(CursorReport)
     }
 
     /// State changes and measurements, in order. **Single consumer.** Finishes when the session ends.
@@ -79,6 +86,9 @@ public actor ClientSession {
     public nonisolated let stats: AsyncStream<ClientStats>
 
     public private(set) var state: State = .idle
+    /// The agent's latest `inputStatus`, or `nil` if it has not sent one (it has no input support,
+    /// or this side's hello did not list `"input"`).
+    public private(set) var inputStatus: InputStatus?
     /// The most recent round-trip measurement, once the first pong has arrived.
     public var roundTrip: RoundTrip? { estimator.latest }
 
@@ -108,6 +118,17 @@ public actor ClientSession {
     private var smoothedLatencyMs: Double?
     private var lastStatsSent: ContinuousClock.Instant?
 
+    private struct InputState {
+        var outbox = InputOutbox()
+        /// False until the input stream is open, and again once it has failed: events are dropped.
+        var isOpen = false
+    }
+    private let input = Mutex(InputState())
+    /// Wakes the input sender. One pending wake-up is enough, however many events are waiting.
+    private let inputSignal: AsyncStream<Void>
+    private let inputSignalContinuation: AsyncStream<Void>.Continuation
+    private var inputTask: Task<Void, Never>?
+
     /// - Parameter now: The local clock in microseconds. Injectable for tests.
     public init(
         transport: any Transport, endpoint: Endpoint, configuration: Configuration,
@@ -122,6 +143,7 @@ public actor ClientSession {
         (frames, frameContinuation) = AsyncStream.makeStream(
             bufferingPolicy: .bufferingOldest(configuration.frameBufferLimit))
         (stats, statsContinuation) = AsyncStream.makeStream(bufferingPolicy: .bufferingNewest(1))
+        (inputSignal, inputSignalContinuation) = AsyncStream.makeStream(bufferingPolicy: .bufferingNewest(1))
     }
 
     /// Connects and runs the session until it ends. Call once.
@@ -160,9 +182,12 @@ public actor ClientSession {
         pingTask?.cancel()
         timeoutTask?.cancel()
         videoTimerTask?.cancel()
+        input.withLock { $0.isOpen = false }
+        inputSignalContinuation.finish()
         await connection.close(.normal)
         // Closing ends the inbound streams; cancelling covers a transport that is slow to say so.
         inboundTask?.cancel()
+        inputTask?.cancel()
         return finish(endReason ?? .connectionLost)
     }
 
@@ -175,6 +200,27 @@ public actor ClientSession {
         }
         await connection?.close(.normal)
     }
+
+    /// Queues one input event for the agent. Synchronous and never waits, so touch and key
+    /// handlers on the main actor can call it directly.
+    ///
+    /// Events go out in order on the input stream. While a send is in flight, waiting moves and
+    /// scrolls merge (`InputOutbox`), so a slow link carries fewer, larger steps. Events are
+    /// **dropped** while there is no input stream: before the handshake, after the session ends,
+    /// or when either side's capabilities lack the `"input"` feature (this side's `Hello` must
+    /// list `Capabilities.inputFeature`).
+    public nonisolated func sendInput(_ event: InputEvent) {
+        let queued = input.withLock { state in
+            guard state.isOpen else { return false }
+            state.outbox.enqueue(event)
+            return true
+        }
+        if queued { inputSignalContinuation.yield() }
+    }
+
+    /// The `seq` of the newest input event handed to the transport (0 before the first). Compare
+    /// with `CursorReport.ackSeq` to see how far behind the agent is.
+    public nonisolated var inputSeq: UInt32 { input.withLock { $0.outbox.lastSeq } }
 
     /// Asks for video, or changes the request, on an established session.
     public func requestVideo(_ request: StartVideo) async {
@@ -313,6 +359,52 @@ public actor ClientSession {
         try? await control?.send(.stats(stats))
     }
 
+    // MARK: Input
+
+    /// Opens the input stream if both sides speak it.
+    private func startInput(agent: Capabilities) {
+        guard inputTask == nil, let connection, agent.features.contains(Capabilities.inputFeature),
+            configuration.hello.capabilities.features.contains(Capabilities.inputFeature)
+        else { return }
+        inputTask = Task { await self.runInput(on: connection) }
+    }
+
+    /// Sends queued events and receives cursor reports until the stream or the session ends.
+    /// Runs outside the actor: nothing here waits for video or control work.
+    private nonisolated func runInput(on connection: any TransportConnection) async {
+        guard let stream = try? await connection.openStream(.input, direction: .bidirectional) else { return }
+        input.withLock { $0.isOpen = true }
+        let events = eventContinuation
+        let reader = Task {
+            var decoder = FrameDecoder(maxPayloadSize: InputCodec.maxPayloadSize)
+            while let chunk = try? await stream.receive(atMost: 16 * 1024) {
+                guard let frames = try? decoder.append(chunk.data) else { return }
+                // Only the newest report in a batch matters.
+                if let report = frames.reversed().lazy.compactMap({ try? InputCodec.decodeReport($0) }).first {
+                    events.yield(.cursor(report))
+                }
+                if chunk.endOfStream { return }
+            }
+        }
+        for await _ in inputSignal {
+            // Everything that piled up while the previous send was in flight goes out as one write.
+            let batch = input.withLock { $0.outbox.drain() }
+            guard !batch.isEmpty else { continue }
+            var data = Data()
+            for item in batch { data.append(contentsOf: InputCodec.encode(item.event, seq: item.seq).encoded()) }
+            do {
+                try await stream.send(data)
+            } catch {
+                break
+            }
+        }
+        input.withLock {
+            $0.isOpen = false
+            $0.outbox.removeAll()
+        }
+        reader.cancel()
+    }
+
     // MARK: Messages
 
     private func handle(_ message: ControlMessage) async {
@@ -325,6 +417,10 @@ public actor ClientSession {
             }
         case .bye(let bye):
             if endReason == nil { endReason = .peerSaidBye(bye.reason) }
+        case .inputStatus(let status):
+            guard status != inputStatus else { break }
+            inputStatus = status
+            eventContinuation.yield(.inputStatus(status))
         default:
             await perform(handshake.receive(message))
             armTimeout()
@@ -336,8 +432,9 @@ public actor ClientSession {
             switch action {
             case .send(let message):
                 try? await control?.send(message)
-            case .established:
+            case .established(let ack):
                 startPinging()
+                startInput(agent: ack.capabilities)
             case .configured:
                 startVideoTimer()
             case .videoFailed(let failure):

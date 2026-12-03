@@ -1,4 +1,5 @@
 import Foundation
+import RDInput
 import RDMedia
 import RDProtocol
 import RDTransport
@@ -24,12 +25,20 @@ public actor AgentSession {
         /// After refusing a client, how long to wait for it to hang up before closing ourselves,
         /// so the refusal has time to arrive.
         public var rejectGrace: Duration
+        /// With a key or button held and no ping from the viewer for this long, everything is
+        /// released (pings come once a second). Covers a phone that vanished mid-press.
+        public var inputWatchdogTimeout: Duration
+        /// How often the input sink's `status` is checked for changes to tell the viewer about.
+        public var inputStatusPollInterval: Duration
 
         public init(
             agentName: String, capabilities: Capabilities, sessionID: String = UUID().uuidString,
             minVersion: UInt16 = minSupportedProtocolVersion, maxVersion: UInt16 = protocolVersion,
-            handshakeTimeout: Duration = .seconds(5), rejectGrace: Duration = .milliseconds(500)
+            handshakeTimeout: Duration = .seconds(5), rejectGrace: Duration = .milliseconds(500),
+            inputWatchdogTimeout: Duration = .seconds(3), inputStatusPollInterval: Duration = .milliseconds(250)
         ) {
+            self.inputWatchdogTimeout = inputWatchdogTimeout
+            self.inputStatusPollInterval = inputStatusPollInterval
             self.agentName = agentName
             self.capabilities = capabilities
             self.sessionID = sessionID
@@ -62,6 +71,8 @@ public actor AgentSession {
     private let connection: any TransportConnection
     private let configuration: Configuration
     private let source: (any VideoSource)?
+    private let inputSink: (any InputSink)?
+    private let inputReceiver: InputReceiver?
     private let isBusy: @Sendable () -> Bool
     private let now: @Sendable () -> UInt64
     private let eventContinuation: AsyncStream<Event>.Continuation
@@ -79,25 +90,39 @@ public actor AgentSession {
     private var startTask: Task<Void, Never>?
     /// Frame IDs count up from 0 for the whole session, across video restarts.
     private var nextFrameID: UInt32 = 0
+    /// The viewer listed the `"input"` feature (and we have a sink), so it may open the input stream.
+    private var inputNegotiated = false
+    private var inputStreamAccepted = false
+    private var lastInputStatus: InputStatus?
+    private var inputStatusTask: Task<Void, Never>?
 
     /// - Parameters:
     ///   - source: Where video comes from. `nil` runs the control channel only.
+    ///   - inputSink: Where the viewer's input is posted. `nil` makes the session view-only: the
+    ///     `"input"` feature is not advertised and an input stream is ignored. With a sink, the
+    ///     feature is advertised whatever `configuration.capabilities.features` says.
     ///   - isBusy: Asked when a hello arrives; return true to refuse with `busy` (single-viewer rule).
     ///   - now: The agent clock in microseconds, the same clock that stamps captured frames.
     public init(
         connection: any TransportConnection, configuration: Configuration, source: (any VideoSource)? = nil,
+        inputSink: (any InputSink)? = nil,
         isBusy: @escaping @Sendable () -> Bool = { false },
         now: @escaping @Sendable () -> UInt64 = { MediaTimestamp.hostNow.microseconds }
     ) {
         self.connection = connection
         self.configuration = configuration
         self.source = source
+        self.inputSink = inputSink
+        inputReceiver = inputSink.map { InputReceiver(sink: $0, watchdogTimeout: configuration.inputWatchdogTimeout) }
         self.isBusy = isBusy
         self.now = now
+        var capabilities = configuration.capabilities
+        capabilities.features.removeAll { $0 == Capabilities.inputFeature }
+        if inputSink != nil { capabilities.features.append(Capabilities.inputFeature) }
         handshake = AgentHandshake(
             configuration: .init(
                 minVersion: configuration.minVersion, maxVersion: configuration.maxVersion,
-                agentName: configuration.agentName, capabilities: configuration.capabilities,
+                agentName: configuration.agentName, capabilities: capabilities,
                 sessionID: configuration.sessionID))
         (events, eventContinuation) = AsyncStream.makeStream()
     }
@@ -121,10 +146,13 @@ public actor AgentSession {
 
         timeoutTask?.cancel()
         graceTask?.cancel()
+        inputStatusTask?.cancel()
         await connection.close(.normal)
         // Closing ends every stream, so these finish promptly. Waiting (rather than cancelling)
         // lets the control stream process a goodbye that was already received.
         for task in streamTasks { await task.value }
+        // The input stream released everything when it ended; this covers a session that never had one.
+        inputReceiver?.releaseAll()
         videoTask?.cancel()
         // Not awaited: a start that is still waiting on the system must not hold the session open.
         // If it finishes later it sees the session is over and stops the source again.
@@ -140,6 +168,22 @@ public actor AgentSession {
     }
 
     /// Ends the session, telling the viewer why. `run()` returns `.stopped`.
+    /// How many input events have been injected so far. For logs: counts only, never the events.
+    public nonisolated var inputEventsApplied: UInt64 { inputReceiver?.appliedCount ?? 0 }
+
+    /// Reads the input sink's `status` now and tells the viewer if it changed. The session also
+    /// does this by itself every `Configuration.inputStatusPollInterval`; call this to skip the wait
+    /// (right after the user grants Accessibility or flips "Allow control", say).
+    public func refreshInputStatus() async {
+        guard inputNegotiated, endReason == nil, let inputSink else { return }
+        let status = inputSink.status
+        guard status != lastInputStatus else { return }
+        lastInputStatus = status
+        // Nothing may stay held on a Mac the viewer can no longer control.
+        if !status.enabled { inputReceiver?.releaseAll() }
+        try? await control?.send(.inputStatus(status))
+    }
+
     public func stop(reason: String = "stopped") async {
         if endReason == nil { endReason = .stopped }
         if let control {
@@ -170,9 +214,14 @@ public actor AgentSession {
             await connection.close(.normal)
         case .control:
             await fail(Reject(code: .protocolError, message: "second control stream"))
+        case .input where inputNegotiated && !inputStreamAccepted && endReason == nil:
+            // One input stream per session, and only once the viewer is accepted. The receiver
+            // runs on this task, outside the actor.
+            inputStreamAccepted = true
+            await inputReceiver?.serve(stream)
         default:
-            // A kind this build doesn't serve (input arrives in M2), or one it doesn't know:
-            // drain and ignore, never fail the connection.
+            // A kind this build doesn't serve or doesn't know, or an input stream that came too
+            // early or twice: drain and ignore, never fail the connection.
             while let chunk = try? await stream.receive(atMost: 64 * 1024), !chunk.endOfStream {}
         }
     }
@@ -182,6 +231,7 @@ public actor AgentSession {
     private func handle(_ message: ControlMessage) async {
         switch message {
         case .ping(let ping):
+            inputReceiver?.notePing()
             try? await control?.send(.pong(Pong(id: ping.id, sentAt: ping.sentAt, receivedAt: now())))
         case .pong:
             break
@@ -193,6 +243,13 @@ public actor AgentSession {
     }
 
     private func perform(_ actions: [AgentHandshake.Action]) async {
+        // Decided before the ack is sent (the first suspension below): the viewer opens its input
+        // stream as soon as it reads the ack, and that stream can reach `accept` before this
+        // method gets as far as `.established`.
+        for case .established(let hello, _) in actions
+        where inputSink != nil && hello.capabilities.features.contains(Capabilities.inputFeature) {
+            inputNegotiated = true
+        }
         for action in actions {
             switch action {
             case .send(let message):
@@ -201,6 +258,10 @@ public actor AgentSession {
                 timeoutTask?.cancel()
                 client = hello
                 eventContinuation.yield(.established(hello, version: version))
+                if inputNegotiated {
+                    await refreshInputStatus()
+                    startInputStatusPolling()
+                }
             case .startVideo(let request):
                 scheduleStart(request)
             case .forceKeyframe(let request):
@@ -246,6 +307,7 @@ public actor AgentSession {
                 return
             }
             // The configuration goes out before the first frame it describes.
+            inputReceiver?.setVideo(displayID: video.config.displayID, epoch: video.config.epoch)
             await perform(handshake.videoStarted(video.config))
             eventContinuation.yield(.videoStarted(video.config))
             let previous = videoTask
@@ -330,6 +392,17 @@ public actor AgentSession {
         timeoutTask = Task { [weak self] in
             do { try await Task.sleep(for: timeout) } catch { return }
             await self?.helloTimeoutFired()
+        }
+    }
+
+    private func startInputStatusPolling() {
+        guard inputStatusTask == nil else { return }
+        let interval = configuration.inputStatusPollInterval
+        inputStatusTask = Task { [weak self] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: interval) } catch { return }
+                await self?.refreshInputStatus()
+            }
         }
     }
 

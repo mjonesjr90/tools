@@ -1,4 +1,5 @@
 import Foundation
+import RDInput
 import RDProtocol
 import RDSecurity
 import RDTransport
@@ -47,6 +48,45 @@ import Testing
         let agentReason = try await within { try await harness.agentResult.value }
         // Over QUIC the goodbye can lose the race with the close; both outcomes are a clean end.
         #expect(agentReason == .peerSaidBye("stopped") || agentReason == .connectionLost)
+        await harness.listener.stop()
+    }
+
+    @Test func aThousandInputEventsArriveInOrderOverLoopbackQUIC() async throws {
+        let identity = try Fixture.identity()
+        let sink = RecordingInputSink()
+        let harness = try await Harness.start(
+            listenOn: QUICTransport(tls: .insecure(identity: identity)), source: FakeVideoSource(), inputSink: sink)
+        let client = ClientSession(
+            transport: QUICTransport(tls: .insecure()), endpoint: harness.endpoint,
+            configuration: Samples.client(hello: Samples.inputHello, video: Samples.start))
+        let log = EventLog()
+        Task { for await event in client.events { log.append(event) } }
+        let run = Task { await client.run() }
+        try await eventually { log.inputStatuses.last?.enabled == true && !log.cursors.isEmpty && log.isStreaming }
+
+        // 500 key taps: 1,000 events that can never merge, sent as fast as the loop runs, with a
+        // short pause now and then so that some go out alone and some in batches.
+        let keys = KeyCode.allNamed.map(\.code).filter { !$0.isModifier && $0 != .capsLock }
+        var expected: [InjectedEvent] = []
+        for index in 0..<500 {
+            let key = keys[index % keys.count]
+            client.sendInput(.key(key, .down))
+            client.sendInput(.key(key, .up))
+            let flags = ModifierFlags.intrinsic(for: key)
+            expected.append(.key(key, down: true, isRepeat: false, flags: flags))
+            expected.append(.key(key, down: false, isRepeat: false, flags: flags))
+            if index % 50 == 49 { try await Task.sleep(for: .milliseconds(2)) }
+        }
+        try await eventually { log.cursors.last?.ackSeq == 1000 }
+        #expect(client.inputSeq == 1000)
+        #expect(sink.events == expected)
+        // Acknowledgements only ever move forward.
+        let acks = log.cursors.map(\.ackSeq)
+        #expect(zip(acks, acks.dropFirst()).allSatisfy { $0 <= $1 })
+
+        await client.stop()
+        _ = try await within { await run.value }
+        _ = try await within { try await harness.agentResult.value }
         await harness.listener.stop()
     }
 
