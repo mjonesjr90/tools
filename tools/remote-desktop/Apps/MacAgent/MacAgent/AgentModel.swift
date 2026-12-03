@@ -8,7 +8,9 @@ final class AgentModel {
     enum Listening: Equatable {
         case off
         case starting
-        case on(port: UInt16)
+        /// Listening is on but this Mac has no Tailscale address; the agent binds nothing until it has one.
+        case waitingForTailscale
+        case on(addresses: [String], port: UInt16)
         case failed(String)
     }
 
@@ -32,14 +34,13 @@ final class AgentModel {
     var fingerprint: String?
     /// The pairing window's content; nil while it has nothing to show yet.
     var pairing: PairingState?
-    /// Tailscale (100.64.0.0/10) addresses of this Mac, for typing into the phone.
-    var tailscaleAddresses: [String] = TailscaleAddresses.current()
 
     var statusLine: String {
         switch listening {
         case .off: "Not listening"
         case .starting: "Starting…"
-        case .on(let port): viewer.map { "Connected: \($0)" } ?? "Listening on port \(port)"
+        case .waitingForTailscale: "Waiting for Tailscale"
+        case .on(let addresses, _): viewer.map { "Connected: \($0)" } ?? "Listening on \(addresses.joined(separator: ", "))"
         case .failed(let message): "Error: \(message)"
         }
     }

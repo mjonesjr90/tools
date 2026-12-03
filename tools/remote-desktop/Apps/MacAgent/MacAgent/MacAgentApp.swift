@@ -67,7 +67,7 @@ struct AgentMenu: View {
     private var isListening: Binding<Bool> {
         Binding {
             switch model.listening {
-            case .on, .starting: true
+            case .on, .starting, .waitingForTailscale: true
             case .off, .failed: false
             }
         } set: { on in
@@ -93,7 +93,7 @@ struct AgentMenu: View {
         if let stats = model.stats {
             Text(stats)
         }
-        Toggle("Listening (no authentication until M3)", isOn: isListening)
+        Toggle("Listening (Tailscale only, no pairing yet)", isOn: isListening)
         Toggle("Allow Control", isOn: allowControl)
         Divider()
         Section("Permissions") {
@@ -116,11 +116,9 @@ struct AgentMenu: View {
             }
         }
         Divider()
-        if model.tailscaleAddresses.isEmpty {
-            Text("No Tailscale address found")
-        } else {
-            ForEach(model.tailscaleAddresses, id: \.self) { address in
-                Button("Copy \(address):\(Endpoint.defaultPort)") {
+        if case .on(let addresses, let port) = model.listening {
+            ForEach(addresses, id: \.self) { address in
+                Button("Copy \(address):\(port)") {
                     NSPasteboard.general.clearContents()
                     NSPasteboard.general.setString(address, forType: .string)
                 }

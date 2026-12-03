@@ -12,8 +12,9 @@ import RDTransport
 actor AgentController {
     private let log = Logger(subsystem: "com.malcomjones.remotedesktop.agent", category: "session")
     private let model: AgentModel
-    private var listener: (any TransportListener)?
+    private var supervisor: ListenerSupervisor?
     private var acceptTask: Task<Void, Never>?
+    private var supervisorStateTask: Task<Void, Never>?
     private var session: AgentSession?
     private var statusTask: Task<Void, Never>?
     /// One for the app's lifetime (M2-DESIGN §3.2). Starts disabled; `refreshInputStatus` keeps its status current.
@@ -28,7 +29,7 @@ actor AgentController {
     }
 
     private func start() async {
-        guard listener == nil else { return }
+        guard supervisor == nil else { return }
         await update { $0.listening = .starting }
         // Ask up front so the agent appears in System Settings › Screen Recording.
         await MainActor.run {
@@ -38,16 +39,25 @@ actor AgentController {
             let p12 = try await DevIdentityStore().loadOrCreate()
             let identity = try TLSIdentity.importPKCS12(p12, passphrase: DevIdentityStore.passphrase)
             let transport = QUICTransport(tls: .insecure(identity: identity))
-            // M1 binds every interface; M3 switches this to `.address(tailscaleIP, port:)`.
-            let listener = try await transport.listen(on: .any(port: Endpoint.defaultPort))
-            self.listener = listener
+            // Tailscale addresses only (M3-DESIGN §5): the supervisor binds each one and follows Tailscale
+            // going down, coming back and changing address.
+            let supervisor = ListenerSupervisor(transport: transport,
+                                                addresses: { LocalInterfaces.tailscale().map(\.address) })
+            self.supervisor = supervisor
             let fingerprint = identity.certificateFingerprint.hex
-            await update {
-                $0.listening = .on(port: listener.port)
-                $0.fingerprint = fingerprint
-                $0.tailscaleAddresses = TailscaleAddresses.current()
+            await update { $0.fingerprint = fingerprint }
+            supervisorStateTask = Task {
+                for await state in supervisor.states {
+                    await self.apply(state)
+                }
             }
-            acceptTask = Task { await self.accept(from: listener) }
+            acceptTask = Task {
+                for await connection in supervisor.connections {
+                    // Each session runs on its own so a second viewer gets a `busy` refusal instead of waiting.
+                    Task { await self.serve(connection) }
+                }
+            }
+            await supervisor.start()
             statusTask = Task {
                 while !Task.isCancelled {
                     await self.refreshInputStatus()
@@ -64,8 +74,10 @@ actor AgentController {
         acceptTask = nil
         statusTask?.cancel()
         statusTask = nil
-        await listener?.stop()
-        listener = nil
+        await supervisor?.stop()
+        supervisor = nil
+        supervisorStateTask?.cancel()
+        supervisorStateTask = nil
         await session?.stop(reason: "listening turned off")
         session = nil
         await update {
@@ -74,14 +86,14 @@ actor AgentController {
         }
     }
 
-    private func accept(from listener: any TransportListener) async {
-        do {
-            for try await connection in listener.connections {
-                // Each session runs on its own so a second viewer gets a `busy` refusal instead of waiting.
-                Task { await self.serve(connection) }
+    private func apply(_ state: ListenerSupervisor.State) async {
+        await update {
+            switch state {
+            case .stopped: $0.listening = .off
+            case .waitingForTailscale: $0.listening = .waitingForTailscale
+            case .listening(let addresses, let port): $0.listening = .on(addresses: addresses, port: port)
+            case .failed(let message): $0.listening = .failed(message)
             }
-        } catch {
-            await update { $0.lastEvent = "Listener stopped: \(error)" }
         }
     }
 
@@ -142,8 +154,6 @@ actor AgentController {
         }
     }
 
-    /// Re-reads the permission, "Allow control", secure input and lock state (1 Hz while listening, and right
-    /// after the menu changes something) and passes changes on to the session (M2-DESIGN §3.6–3.7).
     /// Opens (or replaces) a pairing offer. Wired to `PairingAuthority` in M3 step 14.
     func beginPairing() async {
         await MainActor.run { model.pairing = .unavailable("Pairing is not wired up yet (M3 step 14).") }
@@ -153,6 +163,8 @@ actor AgentController {
         await MainActor.run { model.pairing = nil }
     }
 
+    /// Re-reads the permission, "Allow control", secure input and lock state (1 Hz while listening, and right
+    /// after the menu changes something) and passes changes on to the session (M2-DESIGN §3.6–3.7).
     func refreshInputStatus() async {
         let secureInput = IsSecureEventInputEnabled()
         let locked = Self.isScreenLocked()
