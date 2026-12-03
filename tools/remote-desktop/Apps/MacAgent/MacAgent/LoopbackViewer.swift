@@ -119,13 +119,15 @@ enum LoopbackSelfTest {
     static var isRequested: Bool { UserDefaults.standard.bool(forKey: "rd.selfTest") }
 
     /// `-rd.selfTestCodec h264` (default hevc), `-rd.selfTestLink wifi|5g|5g-poor|relay` (default unlimited),
-    /// `-rd.selfTestSeconds N` (default 5).
+    /// `-rd.selfTestSeconds N` (default 5), `-rd.selfTestReconnect YES` (a second session right after the first,
+    /// against a warm capture; each logs its connect timeline).
     static func run() async {
         let defaults = UserDefaults.standard
         let codec = defaults.string(forKey: "rd.selfTestCodec") ?? "hevc"
         let linkName = defaults.string(forKey: "rd.selfTestLink") ?? "unlimited"
         let link = links[linkName] ?? .unlimited
         let seconds = max(1, defaults.integer(forKey: "rd.selfTestSeconds") == 0 ? 5 : defaults.integer(forKey: "rd.selfTestSeconds"))
+        let reconnect = defaults.bool(forKey: "rd.selfTestReconnect")
         let log = SelfTestLog()
         try? await Task.sleep(for: .seconds(2))
         let hello = Hello(deviceName: "Self Test", deviceModel: "Mac", appVersion: "debug",
@@ -140,43 +142,54 @@ enum LoopbackSelfTest {
             return
         }
         let agent = Task {
-            try await pair.runScreenAgent(name: "Self Test Agent", link: link) { stats in
+            try await pair.runScreenAgent(name: "Self Test Agent", link: link,
+                                          warmWindow: reconnect ? .seconds(20) : .zero) { stats in
                 log.write(String(format: "rate target=%.2f sent=%.2f Mbit/s fps=%.0f/%d scale=%.2f state=%@ %@",
                                  Double(stats.targetBitrate) / 1e6, Double(stats.sentBitrate) / 1e6,
                                  stats.encodedFps, stats.targetFps, stats.scale, stats.state, stats.reason ?? ""))
             }
         }
         try? await Task.sleep(for: .milliseconds(300))
-        let session = ClientSession(
-            transport: QUICTransport(tls: pair.clientTLS),
-            endpoint: Endpoint(host: "127.0.0.1", port: LoopbackPair.viewerPort),
-            configuration: .init(hello: hello, video: StartVideo(codec: codec, maxWidth: 1920, maxHeight: 1200, fps: 60)))
-        let frames = Task {
-            var count = 0, keyframes = 0, bytes = 0
-            for await frame in session.frames {
-                count += 1
-                if frame.isKeyframe { keyframes += 1 }
-                bytes += frame.payload.count
-                await session.noteDisplayed(frame)
+        for round in 1...(reconnect ? 2 : 1) {
+            let session = ClientSession(
+                transport: QUICTransport(tls: pair.clientTLS),
+                endpoint: Endpoint(host: "127.0.0.1", port: LoopbackPair.viewerPort),
+                configuration: .init(hello: hello, video: StartVideo(codec: codec, maxWidth: 1920, maxHeight: 1200, fps: 60)))
+            let frames = Task {
+                var count = 0, keyframes = 0, bytes = 0
+                for await frame in session.frames {
+                    count += 1
+                    if frame.isKeyframe { keyframes += 1 }
+                    bytes += frame.payload.count
+                    await session.noteDisplayed(frame)
+                }
+                return (count, keyframes, bytes)
             }
-            return (count, keyframes, bytes)
-        }
-        let events = Task {
-            for await event in session.events {
-                log.write("client \(event)")
+            let events = Task {
+                for await event in session.events {
+                    log.write("client \(event)")
+                }
             }
+            let run = Task { await session.run() }
+            try? await Task.sleep(for: .seconds(seconds))
+            let stats = await session.videoStats
+            let timeline = await session.timeline
+            await session.stop()
+            let reason = await run.value
+            let (count, keyframes, bytes) = await frames.value
+            await events.value
+            if reconnect {
+                let ms = { (value: Double?) in value.map { String(format: "%.0f", $0) } ?? "-" }
+                log.write("timeline round=\(round) connected=\(ms(timeline.connectedMs)) "
+                          + "established=\(ms(timeline.establishedMs)) configured=\(ms(timeline.configuredMs)) "
+                          + "firstFrame=\(ms(timeline.firstFrameMs)) ms")
+            }
+            guard round == (reconnect ? 2 : 1) else { continue }
+            agent.cancel()
+            log.write(
+                "RESULT frames=\(count) keyframes=\(keyframes) KB=\(bytes / 1024) fps≈\(count / seconds) "
+                    + "latencyMs=\(stats.latencyMs) end=\(reason) codec=\(codec) link=\(linkName)")
         }
-        let run = Task { await session.run() }
-        try? await Task.sleep(for: .seconds(seconds))
-        let stats = await session.videoStats
-        await session.stop()
-        let reason = await run.value
-        agent.cancel()
-        let (count, keyframes, bytes) = await frames.value
-        await events.value
-        log.write(
-            "RESULT frames=\(count) keyframes=\(keyframes) KB=\(bytes / 1024) fps≈\(count / seconds) "
-                + "latencyMs=\(stats.latencyMs) end=\(reason) codec=\(codec) link=\(linkName)")
     }
 
     static let links: [String: ThrottledTransport.Link] = [

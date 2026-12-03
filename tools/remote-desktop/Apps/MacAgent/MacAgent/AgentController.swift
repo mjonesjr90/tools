@@ -34,6 +34,9 @@ actor AgentController {
     private let inputSink = CGEventSink()
     /// Keeps the display on while a viewer is connected.
     private let displayWake = DisplayWake()
+    /// One capture for all sessions, so a reconnect within 20 s finds it warm (M4 step 10).
+    private let screenSource = ScreenVideoSource()
+    private var wakeRelease: Task<Void, Never>?
     /// The two halves of the menu's stats line: the agent's view of the link, and the viewer's latency.
     private var linkStats: String?
     private var viewerStats: String?
@@ -188,6 +191,7 @@ actor AgentController {
         await supervisor?.stop()
         await core?.authority.cancelPairing()
         await session?.stop(reason: reason)
+        await endCapture()
         await update {
             $0.listening = .off
             $0.pairing = nil
@@ -260,17 +264,29 @@ actor AgentController {
             await connection.close(.unauthorized)
             return
         }
+        // Takeover (M4 step 9): the same device reconnecting (its old connection died uncleanly) replaces
+        // its old session instead of being refused as busy until the old one times out.
+        if let current = session, let currentDevice = sessionDevice, currentDevice.fingerprint == device.fingerprint {
+            let seconds = Int(Date.now.timeIntervalSince(sessionStarted ?? .now))
+            session = nil   // the old `serve` then skips its cleanup; this one takes over
+            sessionDevice = nil
+            sessionStarted = nil
+            await connectionLog.record(.sessionEnded(device: currentDevice.name, reason: "replaced", seconds: seconds))
+            await current.stop(reason: Bye.replaced)
+        }
         let busy = session != nil
         let session = AgentSession(
             connection: connection,
             configuration: Self.sessionConfiguration(),
-            source: busy ? nil : ScreenVideoSource(),
+            source: busy ? nil : screenSource,
             inputSink: busy ? nil : inputSink,
             isBusy: { busy })
         if !busy {
             self.session = session
             sessionDevice = device
             sessionStarted = .now
+            wakeRelease?.cancel()
+            wakeRelease = nil
             displayWake.hold()
             // Revoked between admission and here: `revoke` saw no session for it, so stop it now.
             if case .paired = await authority.classify(device.fingerprint) {} else {
@@ -302,7 +318,12 @@ actor AgentController {
             self.session = nil
             sessionDevice = nil
             sessionStarted = nil
-            displayWake.release()
+            // Held through the warm window, so a quick reconnect finds the display on.
+            wakeRelease = Task {
+                try? await Task.sleep(for: .seconds(20))
+                guard !Task.isCancelled else { return }
+                self.releaseWakeIfIdle()
+            }
             linkStats = nil
             viewerStats = nil
             await update {
@@ -342,6 +363,18 @@ actor AgentController {
         default:
             break
         }
+    }
+
+    private func releaseWakeIfIdle() {
+        if session == nil { displayWake.release() }
+    }
+
+    /// Revoke, Disconnect All, Listening off: no warm window.
+    private func endCapture() async {
+        await screenSource.shutdown()
+        wakeRelease?.cancel()
+        wakeRelease = nil
+        if session == nil { displayWake.release() }
     }
 
     // MARK: - Rate control (M4-DESIGN §4)
@@ -446,6 +479,7 @@ actor AgentController {
             await connectionLog.record(.revoked(device: name))
             if sessionDevice?.fingerprint == fingerprint {
                 await session?.stop(reason: Bye.revoked, code: .unauthorized)
+                await endCapture()
             }
         } catch {
             await update { $0.lastEvent = "Couldn't revoke \(name): \(Self.describe(error))" }

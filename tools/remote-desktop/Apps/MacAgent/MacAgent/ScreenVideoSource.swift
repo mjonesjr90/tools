@@ -9,6 +9,11 @@ import ScreenCaptureKit
 /// Captures one display with ScreenCaptureKit and encodes it with `VideoEncoder` (M1-DESIGN §4.1–4.3),
 /// H.264 or HEVC as negotiated, at the rate the session's rate controller sets (M4-DESIGN §3, §4).
 ///
+/// Warm capture (M4-DESIGN §8 piece 2, owner decision Q5): `stop()` only pauses. Capture keeps running
+/// without encoding for `warmWindow`, so a `start` for the same display, size, codec and cursor mode in that
+/// time resumes with a keyframe of the latest picture instead of paying for `SCShareableContent` and
+/// `startCapture`. After the window, or on `shutdown()`, everything is torn down.
+///
 /// All mutable state, including the non-Sendable encoder, lives on `queue`, which is also the
 /// ScreenCaptureKit sample-handler queue, so frames are encoded in capture order without hops.
 final class ScreenVideoSource: NSObject, VideoSource, @unchecked Sendable {
@@ -33,6 +38,20 @@ final class ScreenVideoSource: NSObject, VideoSource, @unchecked Sendable {
     }
 
     private let queue = DispatchQueue(label: "rd.capture", qos: .userInteractive)
+    private let warmWindow: Duration
+
+    /// - Parameter warmWindow: how long a stopped capture stays ready for a matching `start`. Zero: none.
+    init(warmWindow: Duration = .seconds(20)) {
+        self.warmWindow = warmWindow
+    }
+
+    /// What a paused capture can be resumed for.
+    private struct WarmKey: Equatable {
+        var displayID: CGDirectDisplayID
+        var width: Int, height: Int, fps: Int
+        var codec: VideoCodec
+        var showsCursor: Bool
+    }
 
     // Confined to `queue`.
     private var stream: SCStream?
@@ -44,6 +63,10 @@ final class ScreenVideoSource: NSObject, VideoSource, @unchecked Sendable {
     private var keyframePending = true
     private var epoch: UInt8 = 0
     private var started = false
+    private var warmKey: WarmKey?
+    private var config: VideoConfig?
+    private var paused = false
+    private var coolDown: DispatchWorkItem?
 
     func start(_ request: StartVideo, gate: FrameGate) async throws -> VideoStream {
         guard CGPreflightScreenCaptureAccess() else { throw Failure.permissionDenied }
@@ -63,6 +86,10 @@ final class ScreenVideoSource: NSObject, VideoSource, @unchecked Sendable {
         let (width, height) = Self.fit(size, maxWidth: request.maxWidth, maxHeight: request.maxHeight)
         // Above 5 megapixels the encoder can't keep 60 fps (M4-DESIGN §3.1).
         let fps = max(1, min(request.fps, width * height > 5_000_000 ? 30 : 60))
+        let showsCursor = request.cursor != "local"   // M4 step 12 draws it on the client
+        let key = WarmKey(displayID: displayID, width: width, height: height, fps: fps,
+                          codec: VideoCodec(rawValue: request.codec) ?? .h264, showsCursor: showsCursor)
+        if let resumed = resume(key, request: request, gate: gate) { return resumed }
         let encoder = try Self.makeEncoder(request: request, width: width, height: height, fps: fps)
 
         let configuration = SCStreamConfiguration()
@@ -71,7 +98,7 @@ final class ScreenVideoSource: NSObject, VideoSource, @unchecked Sendable {
         configuration.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
         configuration.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(fps))
         configuration.queueDepth = 5
-        configuration.showsCursor = request.cursor != "local"   // M4 step 12 draws it on the client
+        configuration.showsCursor = showsCursor
         configuration.capturesAudio = false       // M8
         configuration.colorSpaceName = CGColorSpace.sRGB
 
@@ -91,6 +118,8 @@ final class ScreenVideoSource: NSObject, VideoSource, @unchecked Sendable {
             self.encoder = encoder
             self.gate = gate
             self.continuation = continuation
+            self.warmKey = key
+            paused = false
             keyframePending = true
             let config = VideoConfig(
                 epoch: epoch, codec: encoder.configuration.codec.rawValue, width: width, height: height, fps: fps,
@@ -98,6 +127,7 @@ final class ScreenVideoSource: NSObject, VideoSource, @unchecked Sendable {
                 displayWidthPoints: size.points.width, displayHeightPoints: size.points.height,
                 nativeWidth: size.pixels.width, nativeHeight: size.pixels.height,
                 cursor: configuration.showsCursor ? "video" : "local")
+            self.config = config
             return (old, config)
         }
         try? await oldStream?.stopCapture()
@@ -131,7 +161,28 @@ final class ScreenVideoSource: NSObject, VideoSource, @unchecked Sendable {
         }
     }
 
+    /// Pauses: the session's frames end, capture stays warm for `warmWindow` (see the type's comment).
     func stop() async {
+        guard warmWindow > .zero else { return await shutdown() }
+        queue.sync {
+            guard stream != nil, !paused else { return }
+            paused = true
+            continuation?.finish()
+            continuation = nil
+            gate = nil
+            let item = DispatchWorkItem { [weak self] in
+                guard let self, self.paused else { return }
+                let stream = self.stream
+                self.teardownLocked()
+                Task { try? await stream?.stopCapture() }
+            }
+            coolDown = item
+            queue.asyncAfter(deadline: .now() + warmWindow.timeInterval, execute: item)
+        }
+    }
+
+    /// Tears capture down now: revoke, Disconnect All, Listening off, and the end of the warm window.
+    func shutdown() async {
         let stream: SCStream? = queue.sync {
             let stream = self.stream
             teardownLocked()
@@ -140,10 +191,46 @@ final class ScreenVideoSource: NSObject, VideoSource, @unchecked Sendable {
         try? await stream?.stopCapture()
     }
 
+    /// Resumes a paused capture if it matches `key`: new frames stream and new gate, a new epoch, and
+    /// a keyframe of the last captured picture at once. Nil if there is nothing to resume.
+    private func resume(_ key: WarmKey, request: StartVideo, gate: FrameGate) -> VideoStream? {
+        queue.sync {
+            guard paused, warmKey == key, let encoder, var config, let lastPixelBuffer else { return nil }
+            coolDown?.cancel()
+            coolDown = nil
+            paused = false
+            let bitrate = request.maxBitrate
+                ?? VideoEncoder.Configuration.defaultBitrate(codec: key.codec, width: key.width,
+                                                              height: key.height, fps: key.fps)
+            try? encoder.setBitrate(bitrate)
+            // The last session's rate control may have lowered the frame rate.
+            if encoder.configuration.fps != key.fps, let stream, let configuration {
+                try? encoder.setFrameRate(key.fps)
+                configuration.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(key.fps))
+                Task { try? await stream.updateConfiguration(configuration) }
+            }
+            let (frames, continuation) = AsyncStream<EncodedFrame>.makeStream(bufferingPolicy: .unbounded)
+            epoch &+= 1
+            config.epoch = epoch
+            config.bitrate = bitrate
+            self.config = config
+            self.gate = gate
+            self.continuation = continuation
+            keyframePending = true
+            encodeLocked(lastPixelBuffer, timestamp: .hostNow)
+            return VideoStream(config: config, frames: frames)
+        }
+    }
+
     // MARK: On `queue`
 
     private func teardownLocked() {
         dispatchPrecondition(condition: .onQueue(queue))
+        coolDown?.cancel()
+        coolDown = nil
+        paused = false
+        warmKey = nil
+        config = nil
         encoder?.finish()
         encoder?.invalidate()
         encoder = nil
@@ -234,5 +321,12 @@ extension ScreenVideoSource: SCStreamOutput {
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
         guard type == .screen else { return }
         handle(sampleBuffer)
+    }
+}
+
+private extension Duration {
+    var timeInterval: TimeInterval {
+        let (seconds, attoseconds) = components
+        return Double(seconds) + Double(attoseconds) / 1e18
     }
 }

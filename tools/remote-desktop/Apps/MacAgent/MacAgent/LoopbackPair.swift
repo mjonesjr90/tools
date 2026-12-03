@@ -29,11 +29,12 @@ struct LoopbackPair: Sendable {
     /// as the real agent (adaptive rate control, HEVC). `link` simulates a slower network (M4-DESIGN §4.4);
     /// `onStats` gets the session's `AgentStats`.
     func runScreenAgent(port: UInt16 = viewerPort, name: String, link: ThrottledTransport.Link = .unlimited,
+                        warmWindow: Duration = .zero,
                         onStats: @escaping @Sendable (AgentStats) -> Void = { _ in }) async throws {
         let transport = ThrottledTransport(QUICTransport(tls: agentTLS), link: link)
         let listener = try await transport.listen(on: .loopback(port: port))
         do {
-            try await serve(listener, name: name, onStats: onStats)
+            try await serve(listener, name: name, source: ScreenVideoSource(warmWindow: warmWindow), onStats: onStats)
         } catch {
             await listener.stop()
             throw error
@@ -41,18 +42,19 @@ struct LoopbackPair: Sendable {
         await listener.stop()
     }
 
-    private func serve(_ listener: any TransportListener, name: String,
+    private func serve(_ listener: any TransportListener, name: String, source: ScreenVideoSource,
                        onStats: @escaping @Sendable (AgentStats) -> Void) async throws {
         for try await connection in listener.connections {
             var configuration = AgentController.sessionConfiguration()
             configuration.agentName = name
             let session = AgentSession(connection: connection, configuration: configuration,
-                                       source: ScreenVideoSource(), inputSink: nil)
+                                       source: source, inputSink: nil)
             let stats = Task {
                 for await stats in session.agentStats { onStats(stats) }
             }
             _ = await session.run()
             stats.cancel()
+            if Task.isCancelled { await source.shutdown() }
             if Task.isCancelled { break }
         }
     }

@@ -920,3 +920,10 @@ archive changes; they are not part of these steps.
   large frame on an idle connection needs about one round trip, whatever the link's rate. With the trace's RTT
   neither spike is overuse; `aSlowSendOnAStillScreenDoesNotCollapseTheBitrate` replays it both ways.
 - Not changed: a still screen at a low target still does not grow by itself.
+
+**Steps 9–10 (Mac app).**
+- Takeover: when the same fingerprint connects while its session is still open, the old session gets `stop(reason: Bye.replaced)` and the new one is served. The connection log records the old one as `sessionEnded` with reason `"replaced"`, so `ConnectionLog` didn't change.
+- The two-viewer self-test wasn't built: the loopback agent serves one connection at a time and bypasses admission, so it can't exercise this path. It waits for the device.
+- Warm capture: one `ScreenVideoSource` (`warmWindow` 20 s) serves every session. `stop()` pauses; a `start` with the same display, size, fps, codec and cursor mode resumes with a keyframe of the last picture, restoring bitrate and fps. The cool-down timer tears it down.
+- Revoke of the current device, Disconnect All and Listening off call `shutdown()` at once. The display-wake assertion is released 20 s after a session ends unless a new one started.
+- Loopback (`-rd.selfTestReconnect YES`): the first frame took about 275 ms on the first connection and about 40 ms on the warm second. The first connection's time is mostly the handshake (about 200 ms).
