@@ -963,3 +963,26 @@ Recorded as the steps land. **[V]** here means run in `swift test` on this Mac (
   `.completeFileProtectionUntilFirstUserAuthentication` and `isExcludedFromBackup` **[V on macOS]**. A corrupt
   file throws (`PairedStoreError.corrupt`) and is never overwritten by `save`; a missing file is an empty list.
 - Store errors are `PairedStoreError` (`keychain(status:operation:)`, `file`, `corrupt`).
+
+### Step 9 — pairing authority
+
+- Every rule of §3.3 that belongs to the authority is a unit test with a hand-moved clock. The two rules that
+  need a connection live elsewhere: the 1 s delay after a wrong token and the 5 s request deadline are
+  `PairingResponder`'s (step 10); "at most 2 unpaired connections" is `AgentAdmission`'s (step 12).
+- Additions to the §3.3 signature:
+  - `offers: AsyncStream<PairingOffer?>` — the window opening and closing, for the pairing window's UI. A window
+    that only runs out of time is noticed (and published) when something next asks (`pairingOffer`, `classify`,
+    the verifier), so the UI runs its own countdown from `PairingOffer.expires`.
+  - `rename(_:to:)` (the design's `changes` already spoke of renames).
+  - `PairingFailure.storeFailed`: the token was right but the store threw. The window stays open. On the wire
+    this is `denied`.
+  - `changes` also fires on `noteConnected` (the menu shows "last connected"), and both streams start with the
+    current value.
+- `.full` does not close the window or use up the code; a fingerprint already on the list can pair again when
+  the list is full (it replaces its own record).
+- `.expired` is only ever seen by a request that was already connected when the time ran out; after that an
+  unknown certificate fails TLS, and a late `redeem` says `.notPairing`.
+- A revoke whose store call throws leaves the device paired (and throws), so the menu cannot show a revoke that
+  did not happen.
+- `TailscalePeer`, `TailscaleSelf`, `WhoisResult` and the `TailscaleWhois` protocol landed here (the authority's
+  `redeem` takes a `TailscalePeer`); the JSON parser and the CLI are step 11.
