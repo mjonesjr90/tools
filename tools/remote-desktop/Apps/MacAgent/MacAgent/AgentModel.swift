@@ -28,8 +28,9 @@ final class AgentModel {
     /// Owner decision M3 Q2: refuse connections when `tailscale whois` can't run. Persisted by the controller.
     var requireIdentityCheck = UserDefaults.standard.bool(forKey: "rd.requireTailscaleIdentity")
     var lastEvent: String?
-    /// The viewer's latest stats line while streaming.
-    var stats: String?
+    /// The viewer's latest stats line while streaming. Not observed: it changes every second, and every observed
+    /// change rebuilds the open menu so its items jump under the pointer. The menu reads it when it opens.
+    @ObservationIgnored var stats: String?
     var screenRecordingGranted = CGPreflightScreenCaptureAccess()
     /// Accessibility (posting input events). Polled at 1 Hz by `AgentController` while listening.
     var accessibilityGranted = AccessibilityPermission.isGranted
