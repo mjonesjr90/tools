@@ -1,6 +1,6 @@
 # M2 design: Control
 
-Status: proposed. Scope: milestone M2 of [PLAN.md](PLAN.md). Builds on [M1-DESIGN.md](M1-DESIGN.md).
+Status: implemented (M2 done 2026-12-03; see §11–12). Scope: milestone M2 of [PLAN.md](PLAN.md). Builds on [M1-DESIGN.md](M1-DESIGN.md).
 
 **Done when:** trackpad and direct-touch modes, clicks, drag, scroll and a hardware keyboard control the Mac from
 the phone. `RemoteKeyboardView` and `RemoteTrackpadView` exist as standalone components and are used as an overlay.
@@ -631,3 +631,53 @@ their own `UIPress`. Steps 12, 15 and 19 settle them.
 4. Until M6 the pointer **stays on the streamed display**.
 5. On-screen keyboard labels: **US ANSI only** for M2 (default, not asked).
 6. **Add an "Allow control" switch** to the agent menu for video-only sessions.
+
+## 11. Implementation notes
+
+Where the code differs from the sections above, the code is right and this list says how. Package API details as
+built are in the doc comments; the notable differences:
+
+- **Wire.** The `text` body is `u16 length + UTF-8` (not bare UTF-8), so a later field can still follow it.
+  Carbon has 120 `kVK_` constants, not 121. `InputStatus` and `VideoFailed` live in `RDProtocol`.
+- **Client.** `ClientSession.sendInput` **drops** events until the input stream is open (both `Hello`s must list
+  `Capabilities.inputFeature`; the first cursor report means it is open). `inputSeq` is assigned when the sender
+  drains the outbox, after coalescing, not at `sendInput`; "all applied" is `!hasPendingInput && ackSeq >= inputSeq`.
+  Cursor reports arrive as `ClientSession.Event.cursor`.
+- **Agent.** `AgentSession` polls `inputSink.status` every 250 ms and advertises `"input"` itself when it has a sink;
+  `refreshInputStatus()` pushes at once. `CGEventSink` starts disabled; `AgentController` sets its status from the
+  1 Hz poll of Accessibility, Allow Control, secure input, lock state and `NSEvent.doubleClickInterval`.
+- **Clamping** keeps the left/top display edge exact and insets only right/bottom by 0.5 pt, so hot corners and a
+  Dock at the edge still work.
+- **Keyboard latching** sends the modifier down at the tap and up after the next key's release, so a latched ⌘ also
+  applies to a trackpad click. `HIDKeyMap` maps PC-only keys (Print Screen → F13 and so on).
+- **Direct touch** scrolls one view point per Mac point (`scrollPointsPerViewPoint = 1`), since the client does not
+  know the display's size in points.
+- **Natural scrolling** is in the toolbar's input-mode menu (release builds too), not only in the debug tuning sheet.
+
+**[A] items settled** (step 12 `-rd.inputSelfTest real` on the MacBook Pro, then the device run):
+
+| Item | Result |
+|---|---|
+| Accessibility grant applies without relaunch | Yes: the 1 Hz poll flipped to enabled and control worked mid-session. |
+| HID-tap relative moves | Exact: a 100-pt square read back as 100.0 pt per side through `CGEvent(source: nil)?.location`. |
+| Modifier keys | Posted as `flagsChanged`; `CGEventSource.flagsState(.hidSystemState)` showed Shift down, then up. |
+| Synthetic phased scroll and momentum | Honoured in Safari and Finder. |
+| Local-event suppression 0 | Not checked on its own; no stutter of the Mac's own trackpad was reported. |
+| Loopback send → `ackSeq` round trip | Median ~3 ms (QUIC on 127.0.0.1). |
+| iOS-reserved chords | Covered by the Shortcuts menu (⌘⇥ verified). |
+
+Still open (not exercised): Caps Lock toggling, the 20-UTF-16-unit `text` chunk limit (no `text` events are sent by
+the M2 UI), and typing into secure fields other than the login window.
+
+## 12. M2 acceptance (2026-12-03): DONE
+
+iPhone Duo → MacBook Pro over Tailscale, real hardware. The owner checked: pointer movement, click, double-click,
+tap-and-a-half and hold-to-drag, drag-select, two-finger right-click, two-finger scroll with momentum, the on-screen
+keyboard (latched and held ⌘ chords, Shift-arrows), the Shortcuts menu, direct touch (tap, scroll, long-press drag
+and right-click), Allow Control switching to view-only, and stuck-key release when the app is killed. **All passed.**
+
+**Lock screen (step 19 spike):** with the Mac locked from Shortcuts › Lock Screen, ScreenCaptureKit kept streaming
+the lock screen and keys typed on the phone's on-screen keyboard reached the password field: the owner unlocked the
+Mac from the phone. So HID-tap posts reach the login window, and `IsSecureEventInputEnabled` being on does not block
+posted events. After a reboot there is still no user session and no agent (M11).
+

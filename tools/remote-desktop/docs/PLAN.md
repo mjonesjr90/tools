@@ -224,3 +224,5 @@ Each milestone ends with something usable you can try on your own devices.
 | 2026-12-02 | Custom keyboard instead of the iOS system keyboard | Needs raw Mac key codes, Cmd/Option/Fn, chords, and a layout that fits half the screen |
 | 2026-12-02 | Async `NetworkConnection<QUIC>` API; one uni stream per video frame; JSON control messages; new `RDSession` module | See [M1-DESIGN.md](M1-DESIGN.md). Verified on device: QUIC over Tailscale works and survives Wi-Fi → cellular |
 | 2026-12-02 | M1 done | iPhone Duo over Tailscale: 2034×1326 at 60 fps H.264, 20–60 ms capture-to-display, 15–40 ms RTT |
+| 2026-12-02 | Binary input events on one reliable bidi stream; client-side acceleration, click counts, momentum and key repeat; raw touches into pure interpreters; new `RDInput` module | See [M2-DESIGN.md](M2-DESIGN.md). Keeps the agent a thin injector and the gesture logic testable with `swift test` |
+| 2026-12-03 | M2 done | iPhone Duo over Tailscale: trackpad and direct touch, clicks, drag, scroll, on-screen and hardware keyboards, Shortcuts menu all pass; the Mac's lock screen streams and can be unlocked from the phone |
