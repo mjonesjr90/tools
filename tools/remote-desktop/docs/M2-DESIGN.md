@@ -622,3 +622,12 @@ their own `UIPress`. Steps 12, 15 and 19 settle them.
 4. **Pointer confinement until M6:** keep the pointer on the streamed display (recommended), or let it cross to other displays?
 5. **On-screen keyboard labels:** US ANSI only for M2 (recommended), or is another layout needed now?
 6. **"Allow control" toggle in the agent menu** for video-only sessions: add it (recommended), or leave it out?
+
+## Owner answers (2026-12-02)
+
+1. Direct-touch one-finger pan **scrolls, like iOS**.
+2. Scrolling is **natural by default**, with a setting to flip it.
+3. Trackpad drag: **both** tap-and-a-half and hold-to-drag (default, not asked).
+4. Until M6 the pointer **stays on the streamed display**.
+5. On-screen keyboard labels: **US ANSI only** for M2 (default, not asked).
+6. **Add an "Allow control" switch** to the agent menu for video-only sessions.
