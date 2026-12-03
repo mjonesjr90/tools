@@ -1071,3 +1071,29 @@ Recorded as the steps land. **[V]** here means run in `swift test` on this Mac (
 - Tests: endpoint order and fallback, identity mismatch, both "not paired" paths in memory, and over real QUIC
   with pinned certificates on loopback (paired session runs; unpaired certificate ends `.notPaired`; wrong agent
   certificate ends `.agentIdentityMismatch`).
+
+### Apps and device acceptance (steps 4, 6, 14–21)
+
+- **Go/no-go A passed [V, device]:** Mac (signed, with the Q1 entitlement) `secureEnclave`, mutual TLS 17.0 ms;
+  iPhone Duo `secureEnclave`, 17.6 ms. Adding the entitlement needed this Mac registered to the team (done with
+  `-allowProvisioningDeviceRegistration`, owner's OK); Screen Recording and Accessibility grants survived.
+- **Go/no-go B passed [V, device]:** `lsof` shows only `UDP 100.94.237.0:7300`; the fd7a IPv6 listener did not bind
+  and the supervisor stays `.listening` on IPv4. The phone reached it through the tunnel. Tailscale off/on was not
+  tried on the device.
+- **Acceptance (§8.2) [V, device], 2026-12-03:** the Duo paired by scanning and streamed; a never-paired client
+  (ephemeral identity, any-agent trust) got `.notPaired` at once on 100.94.237.0 and timed out on the LAN address
+  and 127.0.0.1; revoking the connected Duo dropped it ("This Mac revoked this device") and its reconnect was
+  refused at the handshake. `connections.log` (mode 0600) held only the expected events.
+- **Workspace `Package.resolved`:** Xcode did not write one for the workspace (it uses the package's), so only the
+  package's file is committed (Q6).
+- **App review fixes** (from a review of the app wiring): a connection still in admission can't start a session
+  after Listening off / Disconnect All (a listen generation); `start`/`stop` can't overlap into an orphaned
+  supervisor; a revoke between admission and session start is caught by re-classifying the device; first pairing
+  waits for the bind; a late window close can't cancel a newer offer.
+- **Menu jumping:** the 1 Hz stats line rebuilt the open menu (all observed changes do), so items moved under the
+  pointer while a phone was connected. `AgentModel.stats` is now unobserved and read when the menu opens.
+- **Device name:** iOS returns "iPhone" for `UIDevice.name` without the user-assigned-name entitlement, so that is
+  what the Mac lists. Renaming (`PairingAuthority.rename`) is in the package but not in the menu yet.
+- **Not done:** the optional connect notification (§7.1); choosing among several utun interfaces with
+  `tailscale status`; the M2 `InputSessionTests` timeout flake seen once.
+

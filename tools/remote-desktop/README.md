@@ -3,7 +3,7 @@
 Control a MacBook Pro from an iPhone, iPhone Duo or iPad from anywhere, over [Tailscale](https://tailscale.com).
 On iPhone Duo, partially folding it like a laptop turns the bottom half into a keyboard and trackpad.
 
-**Status:** M2 (control) done: the Mac's screen streams to the iPhone over Tailscale, and the phone controls the Mac as a trackpad, by direct touch, and with an on-screen or hardware keyboard. No authentication yet (M3). See [docs/PLAN.md](docs/PLAN.md) for the full plan, architecture, and milestones.
+**Status:** M3 (secure pairing) done: the Mac's screen streams to the iPhone over Tailscale, the phone controls the Mac as a trackpad, by direct touch, and with an on-screen or hardware keyboard, and only devices paired by QR code can connect, over Tailscale only. See [docs/PLAN.md](docs/PLAN.md) for the full plan, architecture, and milestones.
 
 ## Layout
 
@@ -45,14 +45,30 @@ Both apps sign automatically with team `DS9LN4472U`. Bundle IDs: `com.malcomjone
 3. For control, System Settings › Privacy & Security › Accessibility: choose **Grant Accessibility…** in the agent's
    menu and switch the agent on. If it isn't listed, use **Show Agent in Finder** and drag it into the list (or
    click **+**). The grant applies without relaunching; until then sessions are view-only.
-4. Open the agent and turn on **Listening** in its menu-bar menu. If the macOS firewall asks, allow incoming
-   connections.
-5. Run the **RemoteDesktop** scheme on the iPhone, enter the Mac's Tailscale address (the agent's menu lists it),
-   and tap **Connect**.
+4. In the agent's menu choose **Pair New Device…**. This turns on **Listening** (on the Mac's Tailscale address
+   only) and shows a QR code that is good for one device and 2 minutes. If the macOS firewall asks, allow
+   incoming connections.
+5. Run the **RemoteDesktop** scheme on the iPhone, tap **Add Mac**, and scan the code (or use **Copy Code** on the
+   Mac and **Paste Code** on the phone). The Mac then appears in the phone's list; tap it to connect.
 
-> Until M3 (pairing) there is **no authentication**: while Listening is on, anyone who can reach the Mac on port
-> 7300 can see the screen and, with **Allow Control** on, use the mouse and keyboard. Turn Listening off (or quit
-> the agent) when you're done, and leave it off on untrusted networks.
+### Security
+
+- **Pairing:** each device has its own P-256 key in the Secure Enclave and a self-signed certificate made in the
+  app. Pairing swaps fingerprints through the QR code (which also carries a one-time token), and from then on
+  both sides pin each other's certificate over mutual TLS 1.3. Unpaired devices are refused at the handshake.
+- **Tailscale only:** the agent binds only its Tailscale addresses (100.64.0.0/10, fd7a:115c:a1e0::/48), waits if
+  Tailscale is off, and asks `tailscale whois` that each peer belongs to the same Tailscale user. If `whois`
+  can't run the agent admits the paired device and shows a warning, unless **Require Tailscale Identity Check**
+  is on.
+- **Revoke:** **Paired Devices › *device* › Revoke…** disconnects that device at once and refuses it from then on.
+  **Disconnect All** ends every session, closes pairing and turns Listening off. On the phone, swipe a Mac to
+  **Forget** it.
+- **Log:** **Show Connection Log** reveals `~/Library/Application Support/RemoteDesktopAgent/connections.log`
+  (connection events only: listening, pairings, sessions, refusals, revokes; never screen, input or codes).
+- Listening is remembered across launches, and is on by default once a device is paired.
+- Tailscale ACLs are a second fence: limiting port 7300 on the Mac to your own devices keeps strangers on a
+  shared tailnet from even reaching the handshake.
+- The phone shows as "iPhone" on the Mac: iOS gives apps only the generic device name.
 
 ### Input
 
@@ -76,10 +92,13 @@ add it again:
 tccutil reset Accessibility com.malcomjones.remotedesktop.agent
 ```
 
-Debug launch arguments for the agent: `-rd.listenAtLaunch YES` (start listening) and `-rd.selfTest YES` (stream to
-itself for 5 s and write `~/Library/Application Support/RemoteDesktopAgent/selftest.log`), and
+Debug launch arguments for the agent: `-rd.listenAtLaunch YES` (start listening), `-rd.allowLocalPeers YES` (admit
+connections from this Mac's own addresses, so the Simulator can pair), `-rd.identitySelfTest YES` (load the agent's
+identity and run a mutual-TLS handshake with it), `-rd.selfTest YES` (stream to a loopback agent of its own for 5 s;
+results in `~/Library/Application Support/RemoteDesktopAgent/selftest.log`), and
 `-rd.inputSelfTest recorded|real` (drive an in-process session on loopback port 7301 with a scripted trackpad
 timeline; `real` posts real events, moves the cursor round a 100-pt square and presses Shift, and needs
 Accessibility). Event posting can be switched with `rd.eventSourceState` (`hid`, `combined`, `private`),
-`rd.eventTap` (`hid`, `session`, `annotatedSession`) and `rd.scrollPhases` (`NO` for plain pixel deltas). The iOS app accepts
-`-rd.host <address>` to prefill the host.
+`rd.eventTap` (`hid`, `session`, `annotatedSession`) and `rd.scrollPhases` (`NO` for plain pixel deltas). The debug
+self-tests and the loopback viewer use throwaway identities that pin each other, so they never touch the paired list.
+The iOS app accepts `-rd.pair <code>` (pair without the camera, when Add Mac opens) and `-rd.identitySelfTest YES`.
