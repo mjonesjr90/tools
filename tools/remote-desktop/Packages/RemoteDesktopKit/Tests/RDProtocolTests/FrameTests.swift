@@ -62,6 +62,7 @@ import Testing
         #expect(StreamKind.input.rawValue == 0x03)
         #expect(StreamKind.clipboard.rawValue == 0x04)
         #expect(StreamKind.file.rawValue == 0x05)
+        #expect(StreamKind.pairing.rawValue == 0x06)
         #expect(StreamKind(rawValue: 0x7F) == nil)
     }
 }

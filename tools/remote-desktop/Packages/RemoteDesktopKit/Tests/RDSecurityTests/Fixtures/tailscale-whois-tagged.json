@@ -1,0 +1,13 @@
+{
+  "Node": {
+    "ID": 2222222222222222,
+    "StableID": "nEXAMPLEserver1CNTRL",
+    "Name": "example-server.tail0000.ts.net.",
+    "User": 9999999999999999,
+    "Tags": ["tag:server", "tag:ci"],
+    "Addresses": ["100.64.0.3/32"],
+    "ComputedName": ""
+  },
+  "UserProfile": {"ID": 9999999999999999, "LoginName": "tagged-devices", "DisplayName": "Tagged Devices"},
+  "CapMap": {}
+}

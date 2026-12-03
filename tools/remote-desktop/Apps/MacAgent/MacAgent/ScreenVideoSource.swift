@@ -45,8 +45,15 @@ final class ScreenVideoSource: NSObject, VideoSource, @unchecked Sendable {
 
     func start(_ request: StartVideo, gate: FrameGate) async throws -> VideoStream {
         guard CGPreflightScreenCaptureAccess() else { throw Failure.permissionDenied }
+        // A sleeping display isn't listed; wake it first (lid closed + idle external display, display sleep).
+        await DisplayWake.wakeAndWait()
         let displayID = request.displayID ?? CGMainDisplayID()
-        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        var content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        if !content.displays.contains(where: { $0.displayID == displayID }) {
+            // Just woken: the list can lag the display coming on by a moment.
+            try? await Task.sleep(for: .seconds(1))
+            content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        }
         guard let display = content.displays.first(where: { $0.displayID == displayID }) else {
             throw Failure.displayNotFound(displayID)
         }

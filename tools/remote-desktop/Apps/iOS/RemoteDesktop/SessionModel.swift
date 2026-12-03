@@ -4,6 +4,7 @@ import Observation
 import RDInput
 import RDMedia
 import RDProtocol
+import RDSecurity
 import RDSession
 import RDTransport
 import UIKit
@@ -52,6 +53,14 @@ final class SessionModel {
     }
     private(set) var roundTrip: RoundTrip?
     private(set) var endpoint: Endpoint?
+    /// The paired Mac of the current or last session.
+    private(set) var host: PairedHost?
+    /// Called with the host's ID when it connected, and when the Mac no longer accepts this device or isn't the
+    /// Mac that was paired (`HostStore` records both).
+    @ObservationIgnored var onConnected: (String) -> Void = { _ in }
+    @ObservationIgnored var onNeedsPairing: (String) -> Void = { _ in }
+    @ObservationIgnored private var identity: TLSIdentity?
+    @ObservationIgnored private var fps = 60
     private(set) var stats: ClientStats?
 
     /// The layer the video is drawn into; `VideoDisplayView` hosts it.
@@ -71,10 +80,14 @@ final class SessionModel {
         }
     }
 
-    func connect(host: String, port: UInt16, fps: Int) {
+    /// Connects to a paired Mac: mutual TLS with this device's identity, pinned to the Mac's fingerprint,
+    /// trying its addresses in order (M3-DESIGN §7.2).
+    func connect(to host: PairedHost, identity: TLSIdentity, fps: Int) {
         disconnect()
-        let endpoint = Endpoint(host: host.trimmingCharacters(in: .whitespaces), port: port)
-        self.endpoint = endpoint
+        self.host = host
+        self.identity = identity
+        self.fps = fps
+        endpoint = host.endpoints.first
         roundTrip = nil
         stats = nil
         phase = .connecting
@@ -96,7 +109,8 @@ final class SessionModel {
         let (maxWidth, maxHeight) = Self.nativeVideoBox()
         lastVideoRequest = StartVideo(maxWidth: maxWidth, maxHeight: maxHeight, fps: fps)
         let session = ClientSession(
-            transport: QUICTransport(tls: .insecure()), endpoint: endpoint,
+            transport: QUICTransport(tls: .client(identity: identity, pinning: host.fingerprint)),
+            endpoints: host.endpoints,
             configuration: .init(hello: hello, video: StartVideo(maxWidth: maxWidth, maxHeight: maxHeight, fps: fps)))
         self.session = session
 
@@ -130,6 +144,10 @@ final class SessionModel {
             guard let self, self.session === session else { return }
             self.phase = .ended(Self.describe(reason))
             self.session = nil
+            switch reason {
+            case .notPaired, .agentIdentityMismatch, .peerSaidBye(Bye.revoked): self.onNeedsPairing(host.id)
+            default: break
+            }
         }
     }
 
@@ -179,10 +197,16 @@ final class SessionModel {
         disconnect()
     }
 
-    func didBecomeActive(host: String, port: UInt16, fps: Int) {
+    func didBecomeActive() {
         guard resumeOnForeground else { return }
         resumeOnForeground = false
-        connect(host: host, port: port, fps: fps)
+        reconnect()
+    }
+
+    /// Connects again to the last host.
+    func reconnect() {
+        guard let host, let identity else { return }
+        connect(to: host, identity: identity, fps: fps)
     }
 
     private func handle(_ event: ClientSession.Event) {
@@ -194,7 +218,9 @@ final class SessionModel {
         case .state(.handshaking):
             phase = .handshaking
         case .state(.ready(let ack)), .state(.startingVideo(let ack)):
+            if case .handshaking = phase, let host { onConnected(host.id) }
             phase = .connected(agentName: ack.agentName, version: ack.version)
+            if let session { Task { self.endpoint = await session.connectedEndpoint ?? self.endpoint } }
         case .state(.streaming(let ack, let config)):
             phase = .streaming(agentName: ack.agentName, config)
             videoFailed = nil
@@ -236,12 +262,17 @@ final class SessionModel {
     private static func describe(_ reason: SessionEndReason) -> String {
         switch reason {
         case .stopped: "Disconnected"
+        case .peerSaidBye(Bye.revoked): "This Mac revoked this device. Pair again to connect."
         case .peerSaidBye(let message): message.isEmpty ? "The Mac ended the session" : "The Mac ended the session: \(message)"
         case .rejected(let reject) where reject.code == .busy: "The Mac already has a viewer"
         case .rejected(let reject): "Refused (\(reject.code.rawValue)) \(reject.message)"
         case .timedOut: "The Mac didn't answer in time"
         case .connectFailed(let message): "Couldn't connect: \(message)"
         case .connectionLost: "Connection lost"
+        // QUIC can't tell a refused certificate from another early close, so this also covers a paired device
+        // refused for other reasons (not on the tailnet, Tailscale identity check).
+        case .notPaired: "This Mac did not accept this device. If it was revoked, pair again."
+        case .agentIdentityMismatch: "This is not the Mac you paired with. Nothing was sent to it."
         }
     }
 }

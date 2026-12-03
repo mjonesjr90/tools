@@ -26,6 +26,8 @@ public struct QUICOptions: Sendable, Equatable {
     public var connectTimeout: Duration = .seconds(10)
     /// How long `listen` waits for the listener to become ready.
     public var listenTimeout: Duration = .seconds(5)
+    /// Listener: how long an incoming connection may take to finish its handshake before it is dropped.
+    public var acceptTimeout: Duration = .seconds(10)
 
     public init() {}
 }

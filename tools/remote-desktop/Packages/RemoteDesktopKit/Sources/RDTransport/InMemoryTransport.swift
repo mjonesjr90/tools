@@ -13,14 +13,28 @@ public final class InMemoryTransport: Transport {
         /// overtaking each other. Called with the ID of every stream opened (client-opened
         /// streams are 0, 4, 8, …; listener-side ones are 1, 5, 9, …).
         public var streamDelay: (@Sendable (UInt64) -> Duration?)?
+        /// What the listener side reports as `peerFingerprint`: the certificate the client "presented".
+        public var clientFingerprint: CertificateFingerprint?
+        /// What the client side reports as `peerFingerprint`: the agent's certificate.
+        public var agentFingerprint: CertificateFingerprint?
+        /// What the listener side reports as `remoteAddress`.
+        public var clientAddress: String?
+        /// What the client side reports as `remoteAddress`.
+        public var agentAddress: String?
 
         public init(
             maxDatagramPayload: Int = defaultMaxDatagramPayload, dropDatagram: (@Sendable (Data) -> Bool)? = nil,
-            streamDelay: (@Sendable (UInt64) -> Duration?)? = nil
+            streamDelay: (@Sendable (UInt64) -> Duration?)? = nil,
+            clientFingerprint: CertificateFingerprint? = nil, agentFingerprint: CertificateFingerprint? = nil,
+            clientAddress: String? = nil, agentAddress: String? = nil
         ) {
             self.maxDatagramPayload = maxDatagramPayload
             self.dropDatagram = dropDatagram
             self.streamDelay = streamDelay
+            self.clientFingerprint = clientFingerprint
+            self.agentFingerprint = agentFingerprint
+            self.clientAddress = clientAddress
+            self.agentAddress = agentAddress
         }
     }
 
@@ -36,6 +50,12 @@ public final class InMemoryTransport: Transport {
         self.options = options
     }
 
+    /// A transport that reaches the same listeners as this one, with other options. Lets two
+    /// clients with different certificates or addresses connect to one listener.
+    public func with(_ options: Options) -> any Transport {
+        InMemoryPeerTransport(base: self, options: options)
+    }
+
     /// Two connected connections, without a listener.
     public static func makePair(
         options: Options = Options()
@@ -46,6 +66,10 @@ public final class InMemoryTransport: Transport {
 
     /// Connects to whichever listener of this transport is on `endpoint.port`. The host is ignored.
     public func connect(to endpoint: Endpoint) async throws -> any TransportConnection {
+        try await connect(to: endpoint, options: options)
+    }
+
+    fileprivate func connect(to endpoint: Endpoint, options: Options) async throws -> any TransportConnection {
         guard let listener = state.withLock({ $0.listeners[endpoint.port] }) else {
             throw TransportError.connectFailed("nothing is listening on port \(endpoint.port)")
         }
@@ -75,9 +99,24 @@ public final class InMemoryTransport: Transport {
     }
 }
 
+private struct InMemoryPeerTransport: Transport {
+    let base: InMemoryTransport
+    let options: InMemoryTransport.Options
+
+    func connect(to endpoint: Endpoint) async throws -> any TransportConnection {
+        try await base.connect(to: endpoint, options: options)
+    }
+
+    func listen(on binding: ListenerBinding) async throws -> any TransportListener {
+        try await base.listen(on: binding)
+    }
+}
+
 private final class InMemoryListener: TransportListener {
     let port: UInt16
     let connections: AsyncThrowingStream<any TransportConnection, any Error>
+    let refusedHandshakes: AsyncStream<String?>
+    private let refusalContinuation: AsyncStream<String?>.Continuation
     private let continuation: AsyncThrowingStream<any TransportConnection, any Error>.Continuation
     private let onStop: @Sendable () -> Void
 
@@ -85,6 +124,7 @@ private final class InMemoryListener: TransportListener {
         self.port = port
         self.onStop = onStop
         (connections, continuation) = AsyncThrowingStream.makeStream()
+        (refusedHandshakes, refusalContinuation) = AsyncStream.makeStream()
     }
 
     func accept(_ connection: any TransportConnection) {
@@ -94,6 +134,7 @@ private final class InMemoryListener: TransportListener {
     func stop() async {
         onStop()
         continuation.finish()
+        refusalContinuation.finish()
     }
 }
 
@@ -108,15 +149,21 @@ private final class InMemoryConnection: TransportConnection {
     let inboundStreams: AsyncThrowingStream<any TransportStream, any Error>
     let inboundDatagrams: AsyncStream<Data>
     let maxDatagramPayload: Int
-    let peerFingerprint: CertificateFingerprint? = nil
+    let peerFingerprint: CertificateFingerprint?
+    let remoteAddress: String?
 
     private let streamContinuation: AsyncThrowingStream<any TransportStream, any Error>.Continuation
     private let datagramContinuation: AsyncStream<Data>.Continuation
     private let options: InMemoryTransport.Options
     private let state: Mutex<State>
 
-    private init(options: InMemoryTransport.Options, firstStreamID: UInt64) {
+    private init(
+        options: InMemoryTransport.Options, firstStreamID: UInt64, peerFingerprint: CertificateFingerprint?,
+        remoteAddress: String?
+    ) {
         self.options = options
+        self.peerFingerprint = peerFingerprint
+        self.remoteAddress = remoteAddress
         maxDatagramPayload = options.maxDatagramPayload
         (inboundStreams, streamContinuation) = AsyncThrowingStream.makeStream()
         (inboundDatagrams, datagramContinuation) = AsyncStream.makeStream()
@@ -125,8 +172,12 @@ private final class InMemoryConnection: TransportConnection {
 
     static func makePair(options: InMemoryTransport.Options) -> (InMemoryConnection, InMemoryConnection) {
         // Like QUIC, the two sides number their streams from different bases so IDs never collide.
-        let client = InMemoryConnection(options: options, firstStreamID: 0)
-        let server = InMemoryConnection(options: options, firstStreamID: 1)
+        let client = InMemoryConnection(
+            options: options, firstStreamID: 0, peerFingerprint: options.agentFingerprint,
+            remoteAddress: options.agentAddress)
+        let server = InMemoryConnection(
+            options: options, firstStreamID: 1, peerFingerprint: options.clientFingerprint,
+            remoteAddress: options.clientAddress)
         client.state.withLock { $0.peer = server }
         server.state.withLock { $0.peer = client }
         return (client, server)

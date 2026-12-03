@@ -1,0 +1,22 @@
+{
+  "Version": "1.104.5-example",
+  "TUN": true,
+  "BackendState": "Running",
+  "HaveNodeKey": true,
+  "AuthURL": "",
+  "TailscaleIPs": ["100.64.0.1", "fd7a:115c:a1e0::1"],
+  "Self": {
+    "ID": "nEXAMPLEmac0011CNTRL",
+    "HostName": "Example Mac",
+    "DNSName": "example-mac.tail0000.ts.net.",
+    "OS": "macOS",
+    "UserID": 4242424242424242,
+    "TailscaleIPs": ["100.64.0.1", "fd7a:115c:a1e0::1"],
+    "Online": true
+  },
+  "MagicDNSSuffix": "tail0000.ts.net",
+  "Peer": {
+    "nodekey:1111": {"ID": "nEXAMPLEphone11CNTRL", "HostName": "Example Phone", "UserID": 4242424242424242}
+  },
+  "User": {"4242424242424242": {"ID": 4242424242424242, "LoginName": "someone@example.com"}}
+}

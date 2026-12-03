@@ -288,6 +288,9 @@ public struct Pong: Sendable, Equatable, Codable {
 }
 
 public struct Bye: Sendable, Equatable, Codable {
+    /// The reason an agent gives when it ends a session because the device was revoked.
+    public static let revoked = "revoked"
+
     public var reason: String
 
     public init(reason: String = "") {

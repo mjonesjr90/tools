@@ -23,12 +23,14 @@ public struct QUICTransport: Transport {
         guard let port = NWEndpoint.Port(rawValue: endpoint.port) else {
             throw TransportError.connectFailed("invalid port \(endpoint.port)")
         }
-        // Set when our verifier says no. A refusal ends the attempt at once: on macOS 27 the connection then
-        // fails with a TLS error by itself, but on macOS 26 it can sit in `.preparing` until the connect timeout.
-        let refused = Mutex(false)
+        // Set when our verifier says no, so the failure can be told apart from an unreachable peer.
+        let refused = Flag()
         let (states, continuation) = AsyncStream<NetworkConnection<QUIC>.State>.makeStream()
+        // A refusal ends the attempt at once. On macOS 27 the connection then fails with a TLS error by itself,
+        // but on macOS 26 it can sit in `.preparing` until the connect timeout, which callers would read as an
+        // unreachable peer instead of the wrong one.
         let quic = makeProtocol(isListener: false) {
-            refused.withLock { $0 = true }
+            refused.set()
             continuation.finish()
         }
         let connection = NetworkConnection(to: .hostPort(host: NWEndpoint.Host(endpoint.host), port: port)) { quic }
@@ -64,7 +66,7 @@ public struct QUICTransport: Transport {
             }
         } catch {
             continuation.finish()
-            if refused.withLock({ $0 }) { throw TransportError.connectFailed("the peer's certificate was refused") }
+            if refused.isSet { throw TransportError.peerNotTrusted }
             throw error
         }
         continuation.finish()
@@ -117,7 +119,7 @@ public struct QUICTransport: Transport {
             quic = quic.tls.localIdentity(identity.secIdentity)
         }
         // A listener only sees a peer certificate when it asks for one. This is the single place
-        // where M3's pinning takes effect: it supplies a different `PeerVerifier`.
+        // where pinning takes effect, through the configuration's `PeerVerifier`.
         if !isListener || tls.requireClientCertificate {
             let verifier = tls.verifier
             quic = quic.tls.certificateValidator { _, trust in
@@ -133,6 +135,31 @@ public struct QUICTransport: Transport {
     }
 }
 
+private final class Flag: Sendable {
+    private let value = Atomic<Bool>(false)
+    func set() { value.store(true, ordering: .relaxed) }
+    var isSet: Bool { value.load(ordering: .relaxed) }
+}
+
+/// The IP literal of an endpoint, without port or interface scope. `nil` for a host name.
+func ipLiteral(of endpoint: NWEndpoint?) -> String? {
+    guard case .hostPort(let host, _) = endpoint else { return nil }
+    switch host {
+    case .ipv4(let address):
+        return address.rawValue.map(String.init).joined(separator: ".")
+    case .ipv6(let address):
+        if let mapped = address.asIPv4 { return mapped.rawValue.map(String.init).joined(separator: ".") }
+        var bytes = [UInt8](address.rawValue)
+        var text = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+        guard bytes.count == 16, inet_ntop(AF_INET6, &bytes, &text, socklen_t(text.count)) != nil else { return nil }
+        return String(decoding: text.prefix { $0 != 0 }.map(UInt8.init(bitPattern:)), as: UTF8.self)
+    case .name:
+        return nil
+    @unknown default:
+        return nil
+    }
+}
+
 /// The peer's certificates as DER, leaf first.
 private func certificateChainDER(of trust: sec_trust_t) -> [Data] {
     let secTrust = sec_trust_copy_ref(trust).takeRetainedValue()
@@ -145,29 +172,41 @@ private func certificateChainDER(of trust: sec_trust_t) -> [Data] {
 private final class QUICListener: TransportListener {
     let port: UInt16
     let connections: AsyncThrowingStream<any TransportConnection, any Error>
+    let refusedHandshakes: AsyncStream<String?>
     private let continuation: AsyncThrowingStream<any TransportConnection, any Error>.Continuation
+    private let refusalContinuation: AsyncStream<String?>.Continuation
     private let runTask: Mutex<Task<Void, Never>?>
 
     private init(
         port: UInt16, connections: AsyncThrowingStream<any TransportConnection, any Error>,
-        continuation: AsyncThrowingStream<any TransportConnection, any Error>.Continuation, runTask: Task<Void, Never>
+        continuation: AsyncThrowingStream<any TransportConnection, any Error>.Continuation,
+        refusedHandshakes: AsyncStream<String?>, refusalContinuation: AsyncStream<String?>.Continuation,
+        runTask: Task<Void, Never>
     ) {
         self.port = port
         self.connections = connections
         self.continuation = continuation
+        self.refusedHandshakes = refusedHandshakes
+        self.refusalContinuation = refusalContinuation
         self.runTask = Mutex(runTask)
     }
 
     static func start(_ listener: NetworkListener<QUIC>, options: QUICOptions) async throws -> QUICListener {
         let (connections, continuation) = AsyncThrowingStream<any TransportConnection, any Error>.makeStream()
+        // Refusals are only counted, so a consumer that is slow or absent must not make them pile up.
+        let (refusals, refusalContinuation) = AsyncStream<String?>.makeStream(bufferingPolicy: .bufferingNewest(64))
         let (states, stateContinuation) = AsyncStream<NetworkListener<QUIC>.State>.makeStream()
         listener.onStateUpdate { _, state in stateContinuation.yield(state) }
 
         let runTask = Task {
             do {
                 try await listener.run { connection in
-                    // The connection outlives this handler: it lives as long as our wrapper does.
-                    continuation.yield(QUICConnection(connection, options: options))
+                    // The listener hands a connection over before its handshake has finished, so
+                    // before our verifier has judged the peer. Each waits on its own task: a
+                    // handshake that stalls must not hold up the next connection.
+                    Task {
+                        await admit(connection, options: options, accepted: continuation, refused: refusalContinuation)
+                    }
                 }
                 continuation.finish()
             } catch is CancellationError {
@@ -175,6 +214,7 @@ private final class QUICListener: TransportListener {
             } catch {
                 continuation.finish(throwing: TransportError.listenFailed(String(describing: error)))
             }
+            refusalContinuation.finish()
             stateContinuation.finish()
         }
 
@@ -204,7 +244,31 @@ private final class QUICListener: TransportListener {
             runTask.cancel()
             throw TransportError.listenFailed("the listener has no port")
         }
-        return QUICListener(port: port, connections: connections, continuation: continuation, runTask: runTask)
+        return QUICListener(
+            port: port, connections: connections, continuation: continuation, refusedHandshakes: refusals,
+            refusalContinuation: refusalContinuation, runTask: runTask)
+    }
+
+    /// Waits for the handshake, then hands the connection out; one that fails is dropped and counted.
+    private static func admit(
+        _ connection: NetworkConnection<QUIC>, options: QUICOptions,
+        accepted: AsyncThrowingStream<any TransportConnection, any Error>.Continuation,
+        refused: AsyncStream<String?>.Continuation
+    ) async {
+        // The wrapper is what drives the connection (the handshake does not move until something
+        // uses it), and the connection lives as long as the wrapper does.
+        let wrapped = QUICConnection(connection, options: options)
+        let handshake = wrapped.handshake
+        let ready = try? await withTimeout(options.acceptTimeout) {
+            for await ready in handshake { return ready }
+            return false
+        }
+        if ready == true {
+            accepted.yield(wrapped)
+        } else {
+            refused.yield(wrapped.remoteAddress ?? ipLiteral(of: connection.remoteEndpoint))
+            await wrapped.close(.unauthorized)
+        }
     }
 
     func stop() async {
@@ -214,6 +278,7 @@ private final class QUICListener: TransportListener {
         }
         task?.cancel()
         continuation.finish()
+        refusalContinuation.finish()
     }
 
     deinit {
@@ -234,6 +299,10 @@ private final class QUICConnection: TransportConnection {
     let inboundStreams: AsyncThrowingStream<any TransportStream, any Error>
     let inboundDatagrams: AsyncStream<Data>
     let maxDatagramPayload: Int
+    let remoteAddress: String?
+    /// Listener side: one element, true once the handshake has finished (so the verifier has
+    /// accepted the peer), false if the connection failed first.
+    let handshake: AsyncStream<Bool>
 
     private let streamContinuation: AsyncThrowingStream<any TransportStream, any Error>.Continuation
     private let datagramContinuation: AsyncStream<Data>.Continuation
@@ -241,8 +310,11 @@ private final class QUICConnection: TransportConnection {
 
     init(_ connection: NetworkConnection<QUIC>, options: QUICOptions) {
         maxDatagramPayload = options.maxDatagramPayload
+        remoteAddress = ipLiteral(of: connection.currentPath?.remoteEndpoint) ?? ipLiteral(of: connection.remoteEndpoint)
         (inboundStreams, streamContinuation) = AsyncThrowingStream.makeStream()
         (inboundDatagrams, datagramContinuation) = AsyncStream.makeStream()
+        let handshakeContinuation: AsyncStream<Bool>.Continuation
+        (handshake, handshakeContinuation) = AsyncStream.makeStream(bufferingPolicy: .bufferingOldest(1))
 
         if let seconds = options.keepAliveSeconds {
             connection.keepalive = .seconds(seconds)
@@ -275,14 +347,22 @@ private final class QUICConnection: TransportConnection {
         // `inboundStreams` does not return when the peer goes away, so the state is how we find out.
         connection.onStateUpdate { [weak self] _, state in
             switch state {
-            case .failed, .cancelled: self?.shutDown(closedByPeer: true)
-            case .setup, .waiting, .preparing, .ready: break
+            case .failed, .cancelled:
+                handshakeContinuation.yield(false)
+                self?.shutDown(closedByPeer: true)
+            case .ready:
+                handshakeContinuation.yield(true)
+            case .setup, .waiting, .preparing: break
             @unknown default: break
             }
         }
         // The state may have changed before the handler was installed.
         switch connection.state {
-        case .failed, .cancelled: shutDown(closedByPeer: true)
+        case .failed, .cancelled:
+            handshakeContinuation.yield(false)
+            shutDown(closedByPeer: true)
+        case .ready:
+            handshakeContinuation.yield(true)
         default: break
         }
     }

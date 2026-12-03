@@ -7,12 +7,17 @@ public enum TLSIdentityError: Error, Equatable {
     case importFailed(status: Int32)
     case noIdentityInArchive
     case certificateUnavailable(status: Int32)
+    /// The data is not a DER-encoded X.509 certificate.
+    case invalidCertificate
+    /// The private key is not the one the certificate was issued for.
+    case keyDoesNotMatchCertificate
 }
 
 /// A private key plus its certificate, as presented to the peer during the TLS handshake.
 ///
-/// M1 loads a self-signed development identity from PKCS#12 data. M3 adds an identity that is
-/// generated in-process and stored in the keychain; the rest of the stack only sees this type.
+/// M1 loaded a self-signed development identity from PKCS#12 data (tests still do). From M3 the
+/// key is generated in-process and paired with its certificate by `make(certificateDER:privateKey:)`;
+/// the rest of the stack only sees this type.
 public struct TLSIdentity: @unchecked Sendable {
     // `sec_identity_t` is an immutable, reference-counted object that Security documents as safe
     // to share between threads; it just isn't annotated `Sendable`.
@@ -51,6 +56,37 @@ public struct TLSIdentity: @unchecked Sendable {
         let copyStatus = SecIdentityCopyCertificate(identity, &certificate)
         guard copyStatus == errSecSuccess, let certificate, let secIdentity = sec_identity_create(identity) else {
             throw .certificateUnavailable(status: copyStatus)
+        }
+        let der = SecCertificateCopyData(certificate) as Data
+        return TLSIdentity(
+            secIdentity: secIdentity, certificateDER: der,
+            certificateFingerprint: CertificateFingerprint(sha256OfDER: der))
+    }
+}
+
+extension TLSIdentity {
+    /// Pairs a certificate with its private key. The key may live in the Secure Enclave.
+    ///
+    /// Nothing is read from or written to the Keychain: the identity exists only in this process.
+    public static func make(certificateDER: Data, privateKey: SecKey) throws(TLSIdentityError) -> TLSIdentity {
+        guard let certificate = SecCertificateCreateWithData(nil, certificateDER as CFData) else {
+            throw .invalidCertificate
+        }
+        // `SecIdentityCreate` does not reliably refuse a mismatched key, so compare the public keys here.
+        guard
+            let certificateKey = SecCertificateCopyKey(certificate),
+            let publicKey = SecKeyCopyPublicKey(privateKey),
+            let expected = SecKeyCopyExternalRepresentation(certificateKey, nil) as Data?,
+            let actual = SecKeyCopyExternalRepresentation(publicKey, nil) as Data?,
+            expected == actual
+        else {
+            throw .keyDoesNotMatchCertificate
+        }
+        guard
+            let identity = SecIdentityCreate(nil, certificate, privateKey),
+            let secIdentity = sec_identity_create(identity)
+        else {
+            throw .keyDoesNotMatchCertificate
         }
         let der = SecCertificateCopyData(certificate) as Data
         return TLSIdentity(

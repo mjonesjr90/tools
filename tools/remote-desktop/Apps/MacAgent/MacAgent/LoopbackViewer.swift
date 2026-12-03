@@ -2,6 +2,7 @@
 import AVFoundation
 import RDMedia
 import RDProtocol
+import RDSecurity
 import RDSession
 import RDTransport
 import SwiftUI
@@ -12,7 +13,7 @@ struct LoopbackViewer: View {
     static let windowID = "loopback-viewer"
     static var openAtLaunch: Bool { UserDefaults.standard.bool(forKey: "rd.openLoopbackViewer") }
 
-    @State private var status = "Turn on Listening, then press Connect"
+    @State private var status = "Press Connect to stream this Mac to itself"
     @State private var stats: ClientStats?
     @State private var runTask: Task<Void, Never>?
     @State private var session: ClientSession?
@@ -50,9 +51,18 @@ struct LoopbackViewer: View {
     private func start() {
         let hello = Hello(deviceName: "Loopback Viewer", deviceModel: "Mac", appVersion: "debug",
                           capabilities: Capabilities(maxVideoWidth: 1920, maxVideoHeight: 1200))
+        let pair: LoopbackPair
+        do {
+            pair = try LoopbackPair()
+        } catch {
+            status = "Identity failed: \(error)"
+            return
+        }
+        // Its own agent on loopback (M3 step 19): the real one listens on Tailscale only and needs pairing.
+        let agent = Task { try await pair.runScreenAgent(name: "Loopback Agent") }
         let session = ClientSession(
-            transport: QUICTransport(tls: .insecure()),
-            endpoint: Endpoint(host: "127.0.0.1"),
+            transport: QUICTransport(tls: pair.clientTLS),
+            endpoint: Endpoint(host: "127.0.0.1", port: LoopbackPair.viewerPort),
             configuration: .init(hello: hello, video: StartVideo(maxWidth: 1920, maxHeight: 1200, fps: 60)))
         self.session = session
         let sink = VideoDisplaySink(layer: layer)
@@ -74,7 +84,9 @@ struct LoopbackViewer: View {
                     if case .state(let state) = event { status = Self.describe(state) }
                 }
             }
+            try? await Task.sleep(for: .milliseconds(300))   // let the loopback agent's listener come up
             let reason = await session.run()
+            agent.cancel()
             _ = await (display.value, statsTask.value, events.value)
             status = "Ended: \(reason)"
             if self.session === session { self.session = nil }
@@ -110,8 +122,18 @@ enum LoopbackSelfTest {
         try? await Task.sleep(for: .seconds(2))
         let hello = Hello(deviceName: "Self Test", deviceModel: "Mac", appVersion: "debug",
                           capabilities: Capabilities(maxVideoWidth: 1920, maxVideoHeight: 1200))
+        let pair: LoopbackPair
+        do {
+            pair = try LoopbackPair()
+        } catch {
+            log.write("RESULT fail identity: \(error)")
+            return
+        }
+        let agent = Task { try await pair.runScreenAgent(name: "Self Test Agent") }
+        try? await Task.sleep(for: .milliseconds(300))
         let session = ClientSession(
-            transport: QUICTransport(tls: .insecure()), endpoint: Endpoint(host: "127.0.0.1"),
+            transport: QUICTransport(tls: pair.clientTLS),
+            endpoint: Endpoint(host: "127.0.0.1", port: LoopbackPair.viewerPort),
             configuration: .init(hello: hello, video: StartVideo(maxWidth: 1920, maxHeight: 1200, fps: 60)))
         let frames = Task {
             var count = 0, keyframes = 0, bytes = 0
@@ -133,6 +155,7 @@ enum LoopbackSelfTest {
         let stats = await session.videoStats
         await session.stop()
         let reason = await run.value
+        agent.cancel()
         let (count, keyframes, bytes) = await frames.value
         await events.value
         log.write(

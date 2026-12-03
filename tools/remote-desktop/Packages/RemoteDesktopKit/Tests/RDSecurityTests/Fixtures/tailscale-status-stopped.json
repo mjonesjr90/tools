@@ -1,0 +1,7 @@
+{
+  "Version": "1.104.5-example",
+  "BackendState": "Stopped",
+  "TailscaleIPs": null,
+  "Self": {"ID": "nEXAMPLEmac0011CNTRL", "HostName": "Example Mac", "DNSName": "", "UserID": 4242424242424242, "TailscaleIPs": null},
+  "Peer": null
+}

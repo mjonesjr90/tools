@@ -2,15 +2,17 @@ import Foundation
 
 /// Decides whether to trust the certificate chain a peer presented in the TLS handshake.
 ///
-/// There is no public CA anywhere in this system. M1 accepts any peer; M3 pins the fingerprints
-/// exchanged during pairing by supplying a different verifier. Nothing else changes.
+/// There is no public CA anywhere in this system. Both sides pin the fingerprints exchanged
+/// during pairing: the client with `PinnedPeerVerifier`, the agent with `PairingAuthority.verifier`.
 public protocol PeerVerifier: Sendable {
     /// - Parameter certificateChain: DER-encoded certificates, leaf first.
     func verify(certificateChain: [Data]) async -> Bool
 }
 
-/// Trusts every peer. **M1 only**: with this verifier the connection is encrypted but not
-/// authenticated, so anyone who can reach the port can connect. The name is meant to look wrong.
+/// Trusts every peer. **Tests only**: with this verifier the connection is encrypted but not
+/// authenticated, so anyone who can reach the port can connect. The name is meant to look wrong,
+/// and it is only visible with `@_spi(Insecure) import RDSecurity`.
+@_spi(Insecure)
 public struct InsecureAcceptAnyPeer: PeerVerifier {
     public init() {}
 
@@ -19,12 +21,12 @@ public struct InsecureAcceptAnyPeer: PeerVerifier {
 
 /// The TLS settings for one side of a connection.
 public struct TLSConfiguration: Sendable {
-    /// Required to listen. For a client it is `nil` in M1 and set in M3 (mutual authentication).
+    /// Required to listen, and for a client that the agent should recognise (mutual authentication).
     public var identity: TLSIdentity?
     /// Called with the peer's certificate chain. On a listener it only runs when
     /// `requireClientCertificate` is true.
     public var verifier: any PeerVerifier
-    /// Listener only: demand a client certificate. False in M1, true from M3.
+    /// Listener only: demand a client certificate.
     public var requireClientCertificate: Bool
 
     public init(
@@ -35,8 +37,31 @@ public struct TLSConfiguration: Sendable {
         self.requireClientCertificate = requireClientCertificate
     }
 
-    /// M1's configuration: present `identity` if there is one, and trust any peer.
+    /// M1's configuration: present `identity` if there is one, and trust any peer. Tests only.
+    @_spi(Insecure)
     public static func insecure(identity: TLSIdentity? = nil) -> TLSConfiguration {
         TLSConfiguration(identity: identity, verifier: InsecureAcceptAnyPeer())
+    }
+}
+
+/// Trusts a peer whose leaf certificate has one of the given SHA-256 fingerprints, and nobody else.
+/// No CA, no names and no validity dates are involved: the pin is on the exact certificate bytes.
+public struct PinnedPeerVerifier: PeerVerifier {
+    public let fingerprints: Set<CertificateFingerprint>
+
+    public init(fingerprints: Set<CertificateFingerprint>) {
+        self.fingerprints = fingerprints
+    }
+
+    public func verify(certificateChain: [Data]) async -> Bool {
+        guard let leaf = certificateChain.first else { return false }
+        return fingerprints.contains(CertificateFingerprint(sha256OfDER: leaf))
+    }
+}
+
+extension TLSConfiguration {
+    /// Client: present `identity`, trust exactly one agent certificate.
+    public static func client(identity: TLSIdentity, pinning fingerprint: CertificateFingerprint) -> TLSConfiguration {
+        TLSConfiguration(identity: identity, verifier: PinnedPeerVerifier(fingerprints: [fingerprint]))
     }
 }
