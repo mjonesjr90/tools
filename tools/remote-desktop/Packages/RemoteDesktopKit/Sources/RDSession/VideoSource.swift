@@ -57,4 +57,12 @@ public enum SessionEndReason: Sendable, Equatable {
     case connectFailed(String)
     /// The connection dropped without a goodbye.
     case connectionLost
+    /// Client only: the agent no longer accepts this device's certificate. It was revoked, or
+    /// the agent's list was reset: pair again. Reported when the agent says `bye("revoked")`, and
+    /// when a fresh connection is closed before the agent has answered the hello (in TLS 1.3 a
+    /// refused client certificate looks exactly like that; see `ClientSession.Configuration.refusalWindow`).
+    case notPaired
+    /// Client only: whoever answered at the agent's address presented another certificate than
+    /// the one this device paired with. Nothing was sent to it.
+    case agentIdentityMismatch
 }

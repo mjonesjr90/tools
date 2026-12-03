@@ -352,9 +352,7 @@ struct PairingRig: Sendable {
         let early = ClientSession(
             transport: QUICTransport(tls: .client(identity: phone, pinning: agent.identity.certificateFingerprint)),
             endpoint: Endpoint(host: "127.0.0.1", port: agent.listener.port), configuration: Samples.client())
-        let earlyReason = try await within { await early.run() }
-        #expect(earlyReason != .stopped)
-        if case .ready = await early.state { Issue.record("an unpaired device reached ready") }
+        #expect(try await within { await early.run() } == .notPaired)
 
         let offer = await agent.authority.beginPairing()
         let host = try await PairingClient.pair(with: agent.payload(offer.token), identity: phone, device: PairingFixtures.device)

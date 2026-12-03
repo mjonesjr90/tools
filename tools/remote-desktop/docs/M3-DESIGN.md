@@ -1047,3 +1047,27 @@ Recorded as the steps land. **[V]** here means run in `swift test` on this Mac (
   `ListenerSupervisor.refusedHandshakes`.
 - `ConnectionEvent` strings (`device`, `reason`, `node`) are free text chosen by the app. The type keeps tokens
   and content out only as long as the app passes names and reasons there, never a pairing code.
+
+### Step 13 — client endpoints, the "not paired" endings, revoke
+
+- `ClientSession(transport:endpoints:configuration:now:)` tries the endpoints in order and keeps the first that
+  connects; `connectedEndpoint` says which. The one-endpoint initialiser of M2 remains and delegates to it.
+  - `peerNotTrusted` on one endpoint → the next one is still tried (a stale address may now belong to another
+    machine); if none connects the session ends `.agentIdentityMismatch`.
+  - `rejectedByPeer` → `.notPaired` at once, no further endpoint.
+- **Deviation — how the client learns that it is not paired.** In TLS 1.3 the client's handshake is complete before
+  the agent has judged the client certificate, and the refusal then arrives as a plain connection loss
+  (`POSIX 57`, the same as any close) **[V]**. `rejectedByPeer` is therefore never produced by `QUICTransport`
+  today. Instead: a connection that is closed before the agent has answered anything, within
+  `ClientSession.Configuration.refusalWindow` (2 s) of connecting, ends `.notPaired`.
+  - Caveat: every silent close in that window reads as `.notPaired`, including an admission refusal of a paired
+    device (not on the tailnet, whois) and an agent that quits in that instant. The app's text for `.notPaired`
+    should say "this Mac did not accept this device" and offer pairing again, not claim a revoke.
+- An agent that revokes a live session says `bye("revoked")` (`Bye.revoked`) and closes with `.unauthorized`:
+  `AgentSession.stop(reason:code:)`. The client ends `.notPaired`. Any other goodbye is `.peerSaidBye` as before.
+- **Fix in M2 code found by this step's tests.** `AgentSession.stop` marked the session as over before the goodbye
+  was sent; the control loop could then close the connection first and the client saw `.connectionLost` instead of
+  the goodbye (about 1.5 % of in-memory runs). The goodbye is now sent first **[V]** (1200 runs without a loss).
+- Tests: endpoint order and fallback, identity mismatch, both "not paired" paths in memory, and over real QUIC
+  with pinned certificates on loopback (paired session runs; unpaired certificate ends `.notPaired`; wrong agent
+  certificate ends `.agentIdentityMismatch`).

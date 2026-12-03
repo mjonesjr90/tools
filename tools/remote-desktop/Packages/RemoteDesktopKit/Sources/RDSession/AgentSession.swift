@@ -65,7 +65,7 @@ public actor AgentSession {
     /// The viewer's hello, once the handshake has succeeded.
     public private(set) var client: Hello?
     public private(set) var endReason: SessionEndReason?
-    /// The certificate fingerprint the viewer presented, if any (always `nil` before M3).
+    /// The certificate fingerprint the viewer presented, if any.
     public nonisolated var peerFingerprintHex: String? { connection.peerFingerprint?.hex }
 
     private let connection: any TransportConnection
@@ -167,7 +167,6 @@ public actor AgentSession {
         return reason
     }
 
-    /// Ends the session, telling the viewer why. `run()` returns `.stopped`.
     /// How many input events have been injected so far. For logs: counts only, never the events.
     public nonisolated var inputEventsApplied: UInt64 { inputReceiver?.appliedCount ?? 0 }
 
@@ -184,12 +183,21 @@ public actor AgentSession {
         try? await control?.send(.inputStatus(status))
     }
 
-    public func stop(reason: String = "stopped") async {
-        if endReason == nil { endReason = .stopped }
-        if let control {
+    /// Ends the session, telling the viewer why. `run()` returns `.stopped`.
+    ///
+    /// For a revoked device: `stop(reason: Bye.revoked, code: .unauthorized)`. The viewer then ends
+    /// with `.notPaired`. The close is not delayed for the goodbye to arrive: a revoked device
+    /// gets no extra time on the connection. If the goodbye is lost the viewer sees a dropped
+    /// connection, and `.notPaired` on its next attempt.
+    public func stop(reason: String = "stopped", code: CloseCode = .normal) async {
+        // The goodbye goes out before the session is marked as over. Marked first, the control
+        // loop would see that on its next message (a ping, say) and close the connection while
+        // the goodbye is still on its way out.
+        if endReason == nil, let control {
             try? await control.send(.bye(Bye(reason: reason)))
         }
-        await connection.close(.normal)
+        if endReason == nil { endReason = .stopped }
+        await connection.close(code)
     }
 
     // MARK: Streams

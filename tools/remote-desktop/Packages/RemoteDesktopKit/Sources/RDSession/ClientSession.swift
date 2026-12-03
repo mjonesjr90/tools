@@ -33,12 +33,17 @@ public actor ClientSession {
         /// How many in-order frames may wait in `frames` for the consumer. When it is full, new
         /// frames are discarded and a keyframe is requested once there is room again.
         public var frameBufferLimit: Int
+        /// A connection that the agent closes this soon after it was made, before answering the
+        /// hello, is taken as the agent refusing this device's certificate (`.notPaired`). The
+        /// transport cannot tell a refusal from any other close, so timing has to.
+        public var refusalWindow: Duration
 
         public init(
             hello: Hello, video: StartVideo? = nil, handshakeTimeout: Duration = .seconds(5),
             pingInterval: Duration = .seconds(1), reorder: FrameReorderBuffer.Configuration = .init(),
-            statsInterval: Duration = .seconds(1), frameBufferLimit: Int = 120
+            statsInterval: Duration = .seconds(1), frameBufferLimit: Int = 120, refusalWindow: Duration = .seconds(2)
         ) {
+            self.refusalWindow = refusalWindow
             self.hello = hello
             self.video = video
             self.handshakeTimeout = handshakeTimeout
@@ -92,8 +97,14 @@ public actor ClientSession {
     /// The most recent round-trip measurement, once the first pong has arrived.
     public var roundTrip: RoundTrip? { estimator.latest }
 
+    /// The endpoint the session is connected through, once it is. With several endpoints the app
+    /// can remember which one worked.
+    public private(set) var connectedEndpoint: Endpoint?
+
     private let transport: any Transport
-    private let endpoint: Endpoint
+    private let endpoints: [Endpoint]
+    /// Set once the agent has sent anything on the control stream.
+    private var agentAnswered = false
     private let configuration: Configuration
     private let now: @Sendable () -> UInt64
     private let eventContinuation: AsyncStream<Event>.Continuation
@@ -134,8 +145,19 @@ public actor ClientSession {
         transport: any Transport, endpoint: Endpoint, configuration: Configuration,
         now: @escaping @Sendable () -> UInt64 = { MediaTimestamp.hostNow.microseconds }
     ) {
+        self.init(transport: transport, endpoints: [endpoint], configuration: configuration, now: now)
+    }
+
+    /// - Parameters:
+    ///   - endpoints: Where the agent may be, tried in order until one connects: its Tailscale
+    ///     address, then its MagicDNS name (`PairedHost.endpoints`).
+    ///   - now: The local clock in microseconds. Injectable for tests.
+    public init(
+        transport: any Transport, endpoints: [Endpoint], configuration: Configuration,
+        now: @escaping @Sendable () -> UInt64 = { MediaTimestamp.hostNow.microseconds }
+    ) {
         self.transport = transport
-        self.endpoint = endpoint
+        self.endpoints = endpoints
         self.configuration = configuration
         self.now = now
         reorder = FrameReorderBuffer(configuration: configuration.reorder)
@@ -152,13 +174,30 @@ public actor ClientSession {
         if stopRequested { return finish(.stopped) }
         setState(.connecting)
 
-        let connection: any TransportConnection
-        do {
-            connection = try await transport.connect(to: endpoint)
-        } catch {
-            return finish(endReason ?? .connectFailed(String(describing: error)))
+        var attempt: (any TransportConnection)?
+        var failure = SessionEndReason.connectFailed("no endpoint")
+        for endpoint in endpoints {
+            do {
+                attempt = try await transport.connect(to: endpoint)
+                connectedEndpoint = endpoint
+                break
+            } catch TransportError.peerNotTrusted {
+                // Somebody else answered there. The next endpoint (the name) may still be the right Mac.
+                failure = .agentIdentityMismatch
+            } catch TransportError.rejectedByPeer {
+                failure = .notPaired
+                break
+            } catch {
+                // A wrong certificate seen at one address says more than another being unreachable.
+                if failure != .agentIdentityMismatch { failure = .connectFailed(String(describing: error)) }
+            }
+            if stopRequested { break }
+        }
+        guard let connection = attempt else {
+            return finish(endReason ?? failure)
         }
         self.connection = connection
+        let connectedAt = ContinuousClock.now
         if stopRequested {
             await connection.close(.normal)
             return finish(.stopped)
@@ -188,6 +227,10 @@ public actor ClientSession {
         // Closing ends the inbound streams; cancelling covers a transport that is slow to say so.
         inboundTask?.cancel()
         inputTask?.cancel()
+        if endReason == nil, !agentAnswered, ContinuousClock.now - connectedAt < configuration.refusalWindow {
+            // Closed straight after the TLS handshake, without a word: the agent refused our certificate.
+            return finish(.notPaired)
+        }
         return finish(endReason ?? .connectionLost)
     }
 
@@ -416,6 +459,7 @@ public actor ClientSession {
     // MARK: Messages
 
     private func handle(_ message: ControlMessage) async {
+        agentAnswered = true
         switch message {
         case .ping(let ping):
             try? await control?.send(.pong(Pong(id: ping.id, sentAt: ping.sentAt, receivedAt: now())))
@@ -424,7 +468,7 @@ public actor ClientSession {
                 eventContinuation.yield(.roundTrip(roundTrip))
             }
         case .bye(let bye):
-            if endReason == nil { endReason = .peerSaidBye(bye.reason) }
+            if endReason == nil { endReason = bye.reason == Bye.revoked ? .notPaired : .peerSaidBye(bye.reason) }
         case .inputStatus(let status):
             guard status != inputStatus else { break }
             inputStatus = status
