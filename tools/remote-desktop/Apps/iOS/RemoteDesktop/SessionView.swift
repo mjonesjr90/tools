@@ -27,7 +27,7 @@ struct SessionView: View {
                 .overlay(alignment: .bottomLeading) {
                     if !showsKeyboard {
                         StatsOverlay(config: config, stats: model.stats, roundTrip: model.roundTrip,
-                                     inputEventsSent: model.inputEventsSent, cursor: model.cursor)
+                                     inputStats: model.inputStats)
                             .padding()
                             .allowsHitTesting(false)
                     }
@@ -215,8 +215,7 @@ private struct StatsOverlay: View {
     let config: VideoConfig
     let stats: ClientStats?
     let roundTrip: RoundTrip?
-    let inputEventsSent: Int
-    let cursor: CursorReport?
+    let inputStats: (sent: UInt32, lag: UInt32)?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
@@ -227,8 +226,8 @@ private struct StatsOverlay: View {
             if let stats {
                 Text("Latency \(stats.latencyMs, format: .number.precision(.fractionLength(0))) ms · \(stats.framesDisplayed) frames")
             }
-            if inputEventsSent > 0 {
-                Text("Input \(inputEventsSent) events · ack \(cursor.map { String($0.ackSeq) } ?? "–")")
+            if let inputStats {
+                Text("Input \(inputStats.sent) sent · \(inputStats.lag) unapplied")
             }
         }
         .font(.caption.monospacedDigit())

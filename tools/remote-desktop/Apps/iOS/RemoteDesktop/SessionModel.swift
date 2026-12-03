@@ -36,14 +36,17 @@ final class SessionModel {
     }
     /// Whether the Mac accepts input, and why not. `nil` until the agent says (or if it predates M2).
     private(set) var inputStatus: InputStatus?
-    /// Latest cursor report; drawn locally from M4 on.
-    private(set) var cursor: CursorReport?
+    /// Latest cursor report; drawn locally from M4 on. Not observed: it changes at touch rate.
+    @ObservationIgnored private(set) var cursor: CursorReport?
     /// Set when the Mac could not start video; the session stays connected so Retry needs no reconnect.
     private(set) var videoFailed: VideoFailed?
     /// Maps view points on the picture to normalized Mac display coordinates (direct touch, M4 cursor).
     private(set) var viewport = ViewportMapping(videoSize: CGSize(width: 16, height: 10), viewSize: CGSize(width: 16, height: 10))
-    /// Input events handed to the session, for the stats overlay.
-    private(set) var inputEventsSent = 0
+    /// Input events handed to the session. Not observed: it changes at touch rate.
+    @ObservationIgnored private(set) var inputEventsSent = 0
+    /// For the stats overlay, refreshed with the video stats (1 Hz): wire events sent and how many the Mac
+    /// has not applied yet (`inputSeq - ackSeq`).
+    private(set) var inputStats: (sent: UInt32, lag: UInt32)?
     var trackpadConfiguration: TrackpadConfiguration = SessionModel.loadTrackpadConfiguration() {
         didSet { SessionModel.saveTrackpadConfiguration(trackpadConfiguration) }
     }
@@ -79,6 +82,7 @@ final class SessionModel {
         cursor = nil
         videoFailed = nil
         inputEventsSent = 0
+        inputStats = nil
         sink.flush(removingImage: true)
 
         let device = UIDevice.current
@@ -114,6 +118,11 @@ final class SessionModel {
             let stats = Task { @MainActor [weak self] in
                 for await stats in session.stats {
                     self?.stats = stats
+                    let sent = session.inputSeq
+                    if sent > 0 {
+                        let acked = self?.cursor?.ackSeq ?? 0
+                        self?.inputStats = (sent, sent >= acked ? sent - acked : 0)
+                    }
                 }
             }
             let reason = await session.run()

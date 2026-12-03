@@ -42,7 +42,7 @@ enum InputSelfTest {
         do {
             let p12 = try await DevIdentityStore().loadOrCreate()
             let identity = try TLSIdentity.importPKCS12(p12, passphrase: DevIdentityStore.passphrase)
-            listener = try await QUICTransport(tls: .insecure(identity: identity)).listen(on: .any(port: port))
+            listener = try await QUICTransport(tls: .insecure(identity: identity)).listen(on: .loopback(port: port))
         } catch {
             log.write("INPUT RESULT fail listen: \(error)")
             return
