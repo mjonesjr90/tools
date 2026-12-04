@@ -27,7 +27,8 @@ struct SessionView: View {
     /// screen when the device is flat (every iPhone and iPad, and the iPhone Duo open or closed), and puts it
     /// below or beside the screen when the Duo is folded like a laptop or a book.
     private func streaming(agentName: String, config: VideoConfig) -> some View {
-        NavigationStack {
+        let controls = controls
+        return NavigationStack {
             ArrangementView {
                 InputDeckView(model: model, keyboardToggled: $keyboardToggled) { layout, laptop in
                     if layout != deckLayout { deckLayout = layout }
@@ -35,14 +36,17 @@ struct SessionView: View {
                 }
             } secondary: {
                 RemoteScreenView(model: model, config: config, capturesKeyboard: !showsTuning,
-                                 hidesStats: deckLayout.kind == .overlay)
+                                 hidesStats: deckLayout.kind == .overlay, controlRow: isLaptop ? controls : nil)
             }
             .arrangementViewStyle(.overlay)
             .background(.black, ignoresSafeAreaEdges: .all)
             .navigationTitle(agentName)
             .navigationBarTitleDisplayMode(.inline)
             .toolbarBackground(.hidden, for: .navigationBar)
-            .toolbar { sessionToolbar }
+            .toolbar { sessionToolbar(controls) }
+            // Folded like a laptop the screen pane shows its own control row instead (Q1 = B).
+            .toolbarVisibility(isLaptop ? .hidden : .automatic, for: .navigationBar)
+            .statusBarHidden(isLaptop)
             .sheet(isPresented: $showsTuning) {
                 TrackpadTuningView(configuration: Binding(
                     get: { model.trackpadConfiguration },
@@ -52,43 +56,36 @@ struct SessionView: View {
         }
     }
 
-    @ToolbarContentBuilder
-    private var sessionToolbar: some ToolbarContent {
-        ToolbarItem(placement: .cancellationAction) {
-            Button("Disconnect", systemImage: "xmark", role: .close, action: close)
-        }
-        ToolbarItemGroup(placement: .primaryAction) {
-            if model.isZoomed {
-                Button("Fit", systemImage: "arrow.down.right.and.arrow.up.left", action: model.fitToView)
-            }
-            Menu("Input Mode", systemImage: inputModeSymbol) {
-                Picker("Input Mode", selection: Binding(get: { model.inputMode }, set: { model.inputMode = $0 })) {
-                    Label("Trackpad", systemImage: "rectangle.and.hand.point.up.left").tag(SessionModel.InputMode.trackpad)
-                    Label("Direct Touch", systemImage: "hand.point.up.left").tag(SessionModel.InputMode.direct)
-                }
-                Toggle("Natural Scrolling", isOn: Binding(
-                    get: { model.trackpadConfiguration.naturalScrolling },
-                    set: { model.trackpadConfiguration.naturalScrolling = $0 }))
-                Picker("Statistics", systemImage: "gauge.with.dots.needle.33percent",
-                       selection: Binding(get: { model.statsDisplay }, set: { model.statsDisplay = $0 })) {
-                    ForEach(SessionSettings.StatsDisplay.allCases) { Text($0.title).tag($0) }
-                }
-                .pickerStyle(.menu)
-            }
-            Button(deckLayout.showsKeyboard ? "Hide Keyboard" : "Show Keyboard",
-                   systemImage: deckLayout.showsKeyboard ? "keyboard.chevron.compact.down" : "keyboard") {
-                keyboardToggled.toggle()
-            }
-            ShortcutsMenu(onInput: model.send)
-                .disabled(!model.canControl)
-            #if DEBUG
-            Button("Trackpad Tuning", systemImage: "slider.horizontal.3") { showsTuning = true }
-            #endif
-        }
+    /// The controls of the toolbar and of the laptop pose's row. Reads only state that changes at human pace:
+    /// `isZoomed` is stored apart from the viewport for this.
+    private var controls: SessionControls {
+        SessionControls(
+            disconnect: close, isZoomed: model.isZoomed, fit: model.fitToView,
+            inputMode: Binding(get: { model.inputMode }, set: { model.inputMode = $0 }),
+            naturalScrolling: Binding(get: { model.trackpadConfiguration.naturalScrolling },
+                                      set: { model.trackpadConfiguration.naturalScrolling = $0 }),
+            statsDisplay: Binding(get: { model.statsDisplay }, set: { model.statsDisplay = $0 }),
+            showsKeyboard: deckLayout.showsKeyboard, toggleKeyboard: { keyboardToggled.toggle() },
+            canControl: model.canControl, send: model.send, showTuning: { showsTuning = true })
     }
 
-    private var inputModeSymbol: String {
-        model.inputMode == .trackpad ? "rectangle.and.hand.point.up.left" : "hand.point.up.left"
+    /// One item each, so the bar can drop the least needed first where it is short (M5-DESIGN §3.4).
+    @ToolbarContentBuilder
+    private func sessionToolbar(_ controls: SessionControls) -> some ToolbarContent {
+        ToolbarItem(placement: .cancellationAction) { controls.disconnectButton }
+            .visibilityPriority(.high)
+        if controls.isZoomed {
+            ToolbarItem(placement: .primaryAction) { controls.fitButton }
+                .visibilityPriority(.low)
+        }
+        ToolbarItem(placement: .primaryAction) { controls.inputModeMenu }
+        ToolbarItem(placement: .primaryAction) { controls.keyboardButton }
+            .visibilityPriority(.high)
+        ToolbarItem(placement: .primaryAction) { controls.shortcutsMenu }
+        #if DEBUG
+        ToolbarItem(placement: .primaryAction) { controls.tuningButton }
+            .visibilityPriority(.low)
+        #endif
     }
 
     private var status: some View {

@@ -19,6 +19,8 @@ struct RemoteScreenView: View {
     var capturesKeyboard = true
     /// The keyboard lies over the bottom of the screen (layered deck): the statistics would be under it.
     var hidesStats = false
+    /// The laptop pose: the bars are hidden and the pane draws these controls in a row above the picture.
+    var controlRow: SessionControls?
 
     @Environment(\.layoutDirection) private var layoutDirection
     @Environment(\.displayScale) private var displayScale
@@ -39,6 +41,12 @@ struct RemoteScreenView: View {
                     .frame(width: placement.overlays.width, height: placement.overlays.height)
                     .offset(x: placement.overlays.minX, y: placement.overlays.minY)
                     .allowsHitTesting(false)
+                if let controlRow, let row = placement.controlRow {
+                    SessionControlRow(controls: controlRow)
+                        .environment(\.layoutDirection, layoutDirection)
+                        .frame(width: row.width, height: row.height)
+                        .offset(x: row.minX, y: row.minY)
+                }
             }
             // Pane coordinates are physical: the Mac's screen is never mirrored.
             .environment(\.layoutDirection, .leftToRight)
@@ -57,14 +65,24 @@ struct RemoteScreenView: View {
         var content: CGRect
         /// The unzoomed picture less the home-indicator band: where the badge, banner and statistics go.
         var overlays: CGRect
+        /// The laptop pose's control row, across the top of the pane inside its safe area.
+        var controlRow: CGRect?
     }
 
     private func placement(in proxy: GeometryProxy) -> Placement {
         let safe = proxy.safeAreaInsets
         let isLTR = layoutDirection == .leftToRight
-        let insets = ScreenPlacement.Insets(
+        var insets = ScreenPlacement.Insets(
             top: safe.top, left: isLTR ? safe.leading : safe.trailing, bottom: safe.bottom,
             right: isLTR ? safe.trailing : safe.leading)
+        var row: CGRect?
+        if controlRow != nil {
+            // The row is a bar of our own: it counts as top inset, so the picture is fitted under it.
+            let height = DeckLayout.Metrics().controlRowHeight
+            row = CGRect(x: insets.left, y: insets.top, width: max(proxy.size.width - insets.left - insets.right, 0),
+                         height: height)
+            insets.top += height
+        }
         let occlusions = proxy.reservedRegions(kind: .occlusion, layoutDirectionBehavior: .fixed)
             .filter(\.isActive)
             .map(\.frame)
@@ -74,7 +92,7 @@ struct RemoteScreenView: View {
         var overlays = ScreenPlacement.pictureRect(in: content, aspect: aspect)
         if overlays.isEmpty { overlays = content }
         overlays.size.height = max(min(overlays.maxY, proxy.size.height - insets.bottom) - overlays.minY, 0)
-        return Placement(content: content, overlays: overlays)
+        return Placement(content: content, overlays: overlays, controlRow: row)
     }
 }
 
