@@ -48,11 +48,17 @@ final class SessionModel {
         var controller = ViewportController()
         controller.setSizes(video: CGSize(width: 16, height: 10), view: .zero)
         return controller
-    }()
+    }() {
+        didSet {
+            if viewportController.isZoomed != isZoomed { isZoomed = viewportController.isZoomed }
+        }
+    }
     /// Maps view points on the picture to normalized Mac display coordinates (direct touch, M4 cursor), and
     /// places the picture.
     var viewport: ViewportMapping { viewportController.mapping }
-    var isZoomed: Bool { viewportController.isZoomed }
+    /// Stored apart from `viewportController`, which changes on every layout and pan: the toolbar reads this,
+    /// and reading the controller would rebuild the toolbar (and flicker an open menu) at that rate.
+    private(set) var isZoomed = false
     /// Pans the zoomed picture after the pointer in trackpad mode, every display frame.
     @ObservationIgnored private lazy var followTicker = FrameTicker { [weak self] in self?.followCursor() }
     /// Input events handed to the session. Not observed: it changes at touch rate.

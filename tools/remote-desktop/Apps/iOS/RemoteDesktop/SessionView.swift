@@ -23,7 +23,10 @@ struct SessionView: View {
         NavigationStack {
             RemoteScreenView(model: model, capturesKeyboard: !showsTuning)
                 .ignoresSafeArea()
-                .overlay(alignment: .top) {
+                // Each overlay reads its fast-changing state inside `Isolated`, so a stats tick or input-status
+                // change re-renders only that overlay, not this view and its toolbar: an open menu would
+                // otherwise be rebuilt every second and flicker.
+                .overlay(alignment: .top) { Isolated {
                     if let badge = model.badge {
                         Label(badge, systemImage: "arrow.triangle.2.circlepath")
                             .font(.footnote.bold())
@@ -36,12 +39,14 @@ struct SessionView: View {
                     } else {
                         inputBanner
                     }
-                }
+                } }
                 .overlay(alignment: .bottomLeading) {
                     if !showsKeyboard, model.statsDisplay != .off {
-                        StatsOverlay(values: statsValues(config: config), detailed: model.statsDisplay == .detailed)
-                            .padding()
-                            .allowsHitTesting(false)
+                        Isolated {
+                            StatsOverlay(values: statsValues(config: config), detailed: model.statsDisplay == .detailed)
+                        }
+                        .padding()
+                        .allowsHitTesting(false)
                     }
                 }
                 .overlay(alignment: .bottom) {
@@ -237,4 +242,12 @@ struct SessionView: View {
         default: .secondary
         }
     }
+}
+
+/// Runs `content` in its own body, so the observable state it reads invalidates only this view and not the
+/// view that contains it.
+private struct Isolated<Content: View>: View {
+    @ViewBuilder let content: () -> Content
+
+    var body: some View { content() }
 }
