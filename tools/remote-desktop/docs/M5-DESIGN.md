@@ -470,3 +470,27 @@ steps 1–3 the iOS work can go straight through.
 - Checked: `swift test` and `CI=true swift test` (153 tests in `RDInput`), no warnings; the Mac agent and the
   iOS app build unchanged (the iOS build's only warnings are the known iOS 27 deprecations in
   `RDMedia/VideoDisplaySink.swift`, M4 §15).
+
+**Steps 4–8 (iOS app).** Built for the iOS Simulator with no new warnings; `swift test` unchanged and green. Not yet
+run in a simulator by the app engineer: every layout check of §4 is open.
+
+- **Demo session** (`-rd.demoSession YES`, DEBUG): `SessionModel.startDemo()` from `HostsView` once per launch. The
+  still picture is set as the display layer's `contents` (no encoder, and no call to the deprecated enqueue API
+  outside `RDMedia`); that it shows under `AVSampleBufferDisplayLayer` is **[A]** until the first simulator run.
+  The demo also draws a pointer moved by the relative and absolute moves it is sent (so the deck trackpad and
+  follow-the-pointer can be seen), logs keys and buttons as `demo input …` (the swipe chords show there), logs
+  `video box` without requesting anything, and refreshes the statistics' input count once a second.
+- **Overlays** sit in the **unzoomed picture rectangle** less the home-indicator band, not the content rectangle:
+  in open portrait the content rectangle is the whole pane, whose top is under the bar; the picture never is.
+- **Scale**: the view's `displayScale` is passed with the size (`setViewSize(_:scale:)`). While it equals the scene
+  screen's `scale`, that screen's `nativeScale` is still used, so non-Duo devices keep M4's box exactly.
+- **Pinch** `.pointer` before the pointer is known zooms about the picture's centre (the screen's trackpad surface
+  now covers the pane, so its finger points are no longer picture points); `.fingers` is direct touch's.
+- **RTL**: the pane's layers are laid out left-to-right (the Mac's screen is never mirrored) and occlusions are
+  read with `layoutDirectionBehavior: .fixed`; the control row keeps the user's direction.
+- **Toolbar**: the primary group became one `ToolbarItem` per control so each can carry a `visibilityPriority`
+  (Disconnect and Keyboard `.high`, Fit and Tuning `.low`). The control row also has Trackpad Tuning in DEBUG, so the
+  sheet stays reachable with the bars hidden. The tuning sheet got a Swipe Distance slider beside the toggle.
+- **Deck**: opaque `systemGray6` beside the screen; the layered keyboard's material is drawn down into the home
+  indicator band explicitly. `DeckLayout.kind` / `hasTrackpad` / `showsKeyboard` are app-side extensions.
+  `RemoteTrackpadView` and `ShortcutsMenu` needed no change.
