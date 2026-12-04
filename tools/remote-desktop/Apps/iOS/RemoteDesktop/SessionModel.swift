@@ -1,6 +1,7 @@
 import AVFoundation
 import Foundation
 import Observation
+import OSLog
 import RDInput
 import RDMedia
 import RDProtocol
@@ -62,6 +63,22 @@ final class SessionModel {
     @ObservationIgnored private var identity: TLSIdentity?
     @ObservationIgnored private var fps = 60
     private(set) var stats: ClientStats?
+    /// The agent's side of the link (M4), once a second from an agent that sends it; `nil` from an M3 agent.
+    private(set) var agentStats: AgentStats?
+    /// How long this session took to connect and show its first frame, refreshed with the stats.
+    private(set) var timeline: ConnectTimeline?
+    /// Measured on this side from the stats: video bits and frames per second over the last interval.
+    private(set) var receivedBitrate: Double?
+    private(set) var displayedFps: Double?
+    @ObservationIgnored private var lastStatsSample: (stats: ClientStats, at: ContinuousClock.Instant)?
+    /// How much the stats overlay shows. Persisted.
+    var statsDisplay: SessionSettings.StatsDisplay = SessionSettings.statsDisplay {
+        didSet { SessionSettings.statsDisplay = statsDisplay }
+    }
+    /// HEVC failed to decode repeatedly in this session, so it was asked for H.264 (M4-DESIGN §13 R4).
+    private(set) var fellBackToH264 = false
+    @ObservationIgnored private var decodeFailures: [ContinuousClock.Instant] = []
+    @ObservationIgnored private let log = Logger(subsystem: "com.malcomjones.remotedesktop", category: "session")
 
     /// The layer the video is drawn into; `VideoDisplayView` hosts it.
     let displayLayer = AVSampleBufferDisplayLayer()
@@ -90,6 +107,13 @@ final class SessionModel {
         endpoint = host.endpoints.first
         roundTrip = nil
         stats = nil
+        agentStats = nil
+        timeline = nil
+        receivedBitrate = nil
+        displayedFps = nil
+        lastStatsSample = nil
+        fellBackToH264 = false
+        decodeFailures = []
         phase = .connecting
         inputStatus = nil
         cursor = nil
@@ -99,19 +123,22 @@ final class SessionModel {
         sink.flush(removingImage: true)
 
         let device = UIDevice.current
+        let codecs = SessionSettings.videoCodecs
         let hello = Hello(
             deviceName: device.name, deviceModel: device.model,
             appVersion: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0",
-            capabilities: Capabilities(maxVideoWidth: 3840, maxVideoHeight: 2160, maxFps: fps,
-                                      features: [Capabilities.inputFeature]))
+            capabilities: Capabilities(videoCodecs: codecs, maxVideoWidth: 3840, maxVideoHeight: 2160, maxFps: fps,
+                                      features: [Capabilities.inputFeature, Capabilities.agentStatsFeature]))
         // Ask for the screen's native pixel size, long side first: the Mac's display is landscape and the
         // agent fits it inside this box.
         let (maxWidth, maxHeight) = Self.nativeVideoBox()
-        lastVideoRequest = StartVideo(maxWidth: maxWidth, maxHeight: maxHeight, fps: fps)
+        // An agent from before M4 ignores `codec` and sends H.264; the sink follows whatever arrives.
+        let request = StartVideo(codec: codecs[0], maxWidth: maxWidth, maxHeight: maxHeight, fps: fps)
+        lastVideoRequest = request
         let session = ClientSession(
             transport: QUICTransport(tls: .client(identity: identity, pinning: host.fingerprint)),
             endpoints: host.endpoints,
-            configuration: .init(hello: hello, video: StartVideo(maxWidth: maxWidth, maxHeight: maxHeight, fps: fps)))
+            configuration: .init(hello: hello, video: request))
         self.session = session
 
         runTask = Task { [weak self] in
@@ -123,24 +150,35 @@ final class SessionModel {
             let display = Task { @MainActor [weak self] in
                 for await frame in session.frames {
                     guard let self, self.session === session else { continue }
+                    let wasShowing = !self.sink.isAwaitingKeyframe
                     switch self.sink.enqueue(frame) {
                     case .displayed: await session.noteDisplayed(frame)
-                    case .needsKeyframe: await session.requestKeyframe(.decodeError)
+                    case .needsKeyframe:
+                        // A stream that was decoding broke (not one still waiting for its keyframe).
+                        if wasShowing { self.noteDecodeFailure(of: frame.codec) }
+                        await session.requestKeyframe(.decodeError)
                     }
                 }
             }
             let stats = Task { @MainActor [weak self] in
                 for await stats in session.stats {
-                    self?.stats = stats
+                    self?.noteStats(stats)
                     let sent = session.inputSeq
                     if sent > 0 {
                         let acked = self?.cursor?.ackSeq ?? 0
                         self?.inputStats = (sent, sent >= acked ? sent - acked : 0)
                     }
+                    let timeline = await session.timeline
+                    self?.timeline = timeline
+                }
+            }
+            let agentStats = Task { @MainActor [weak self] in
+                for await stats in session.agentStats {
+                    self?.agentStats = stats
                 }
             }
             let reason = await session.run()
-            _ = await (events.value, display.value, stats.value)
+            _ = await (events.value, display.value, stats.value, agentStats.value)
             guard let self, self.session === session else { return }
             self.phase = .ended(Self.describe(reason))
             self.session = nil
@@ -239,6 +277,37 @@ final class SessionModel {
         case .state(.idle):
             break
         }
+    }
+
+    /// Received bitrate and displayed frame rate from two successive stats.
+    private func noteStats(_ new: ClientStats) {
+        let now = ContinuousClock.now
+        if let (old, at) = lastStatsSample, new.bytesReceived >= old.bytesReceived,
+            new.framesDisplayed >= old.framesDisplayed {
+            let seconds = (now - at) / .seconds(1)
+            if seconds > 0.2 {
+                receivedBitrate = Double(new.bytesReceived - old.bytesReceived) * 8 / seconds
+                displayedFps = Double(new.framesDisplayed - old.framesDisplayed) / seconds
+            }
+        }
+        lastStatsSample = (new, now)
+        stats = new
+    }
+
+    /// HEVC that breaks three times in five seconds is given up for this session (M4-DESIGN §13 R4): the
+    /// stream is asked for again as H.264.
+    private func noteDecodeFailure(of codec: VideoCodec) {
+        guard codec == .hevc, !fellBackToH264, let session, var request = lastVideoRequest else { return }
+        let now = ContinuousClock.now
+        decodeFailures = decodeFailures.filter { now - $0 < .seconds(5) } + [now]
+        log.notice("HEVC decode failure \(self.decodeFailures.count, privacy: .public) in 5 s")
+        guard decodeFailures.count >= 3 else { return }
+        fellBackToH264 = true
+        decodeFailures = []
+        request.codec = VideoCodec.h264.rawValue
+        lastVideoRequest = request
+        log.notice("HEVC keeps failing to decode: asking for H.264")
+        Task { await session.requestVideo(request) }
     }
 
     private static func loadTrackpadConfiguration() -> TrackpadConfiguration {

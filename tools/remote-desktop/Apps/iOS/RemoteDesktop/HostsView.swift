@@ -6,7 +6,8 @@ import SwiftUI
 /// The paired Macs (M3-DESIGN §7.2). Tap to connect, Add Mac to pair, swipe to forget.
 struct HostsView: View {
     @State private var store: HostStore
-    @AppStorage("rd.fps30") private var lowFrameRate = false
+    @AppStorage(SessionSettings.lowFrameRateKey) private var lowFrameRate = false
+    @AppStorage(SessionSettings.h264OnlyKey) private var h264Only = false
     @State private var session = SessionModel()
     @State private var showingSession = false
     @State private var addingHost = false
@@ -40,9 +41,17 @@ struct HostsView: View {
                 }
                 Section {
                     Toggle("30 fps (for cellular)", isOn: $lowFrameRate)
+                    Toggle("H.264 Only", isOn: $h264Only)
+                } header: {
+                    Text("Video")
                 } footer: {
-                    Text("Protocol v\(protocolVersion)")
-                        .font(.footnote.monospaced())
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(SessionSettings.canDecodeHEVC
+                             ? "HEVC is used when the Mac can send it. H.264 only is for comparing, or if the picture breaks up."
+                             : "This device has no HEVC hardware decoder, so it always uses H.264.")
+                        Text("Protocol v\(protocolVersion)")
+                            .font(.footnote.monospaced())
+                    }
                 }
                 #if DEBUG
                 IdentitySelfTestSection()

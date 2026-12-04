@@ -999,3 +999,10 @@ archive changes; they are not part of these steps.
   - Deviation: the loopback viewer doesn't draw the predicted pointer (the loopback agent has no input sink, so `"cursor"` isn't advertised there). The iOS step 18 is where it gets drawn.
 - iOS: `DirectTouchView` and `RemoteTrackpadView` ignore `.pinch`/`.pinchEnded` until step 17.
 - Not new: building the iOS app shows iOS 27 deprecation warnings in `RDMedia/VideoDisplaySink.swift` (`AVSampleBufferDisplayLayer.status`, `enqueue`, `flush`). `swift build` targets macOS and doesn't show them.
+
+**Step 14 (iOS: HEVC and stats).**
+- The hello lists `["hevc", "h264"]` and `"agentStats"`; `StartVideo.codec` is the first of those. HEVC is listed only when `VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC)` says so and **H.264 Only** (hosts screen, Video section, `rd.h264Only`) is off. The Simulator on this Mac has no HEVC decoder, so it always streams H.264.
+- R4 fallback: a stream that was decoding and then needs a keyframe (the sink flushed: a frame failed to wrap or the layer failed) counts as a decode failure. Three HEVC failures in 5 s re-request the same box as H.264 for the rest of the session; the detailed overlay then says "HEVC failed". Frames that merely wait for a keyframe after a gap don't count.
+- `StatsOverlay.swift`: compact `HEVC · 60 fps · 3.1 Mbit/s · 38 ms · direct`. Detailed adds the size (and native size, scale step), target / sent / received Mbit/s, RTT (ours, QUIC's, send delay), drops, refused frames, network, rate state and reason, the connect timeline (connected / established / configured / first frame, ms) and the input line. Off / Compact / Detailed is in the session's Input Mode menu, persisted as `rd.statsDisplay` (default Compact).
+- fps and Mbit/s in the compact line are **measured on the phone** (displayed frames, received bytes, from successive `ClientStats`), so an M3 agent shows the same numbers; the path and rate state need `agentStats`.
+- Untested until the device: HEVC decode and the R4 fallback on hardware; the overlay with a live `agentStats`. Checked: build, the hosts screen in the Simulator, the overlay's previews (M4 and M3 agent).

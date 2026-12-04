@@ -25,9 +25,8 @@ struct SessionView: View {
                 .ignoresSafeArea()
                 .overlay(alignment: .top) { inputBanner }
                 .overlay(alignment: .bottomLeading) {
-                    if !showsKeyboard {
-                        StatsOverlay(config: config, stats: model.stats, roundTrip: model.roundTrip,
-                                     inputStats: model.inputStats)
+                    if !showsKeyboard, model.statsDisplay != .off {
+                        StatsOverlay(values: statsValues(config: config), detailed: model.statsDisplay == .detailed)
                             .padding()
                             .allowsHitTesting(false)
                     }
@@ -69,6 +68,11 @@ struct SessionView: View {
                 Toggle("Natural Scrolling", isOn: Binding(
                     get: { model.trackpadConfiguration.naturalScrolling },
                     set: { model.trackpadConfiguration.naturalScrolling = $0 }))
+                Picker("Statistics", systemImage: "gauge.with.dots.needle.33percent",
+                       selection: Binding(get: { model.statsDisplay }, set: { model.statsDisplay = $0 })) {
+                    ForEach(SessionSettings.StatsDisplay.allCases) { Text($0.title).tag($0) }
+                }
+                .pickerStyle(.menu)
             }
             Button(showsKeyboard ? "Hide Keyboard" : "Show Keyboard",
                    systemImage: showsKeyboard ? "keyboard.chevron.compact.down" : "keyboard") {
@@ -80,6 +84,13 @@ struct SessionView: View {
             Button("Trackpad Tuning", systemImage: "slider.horizontal.3") { showsTuning = true }
             #endif
         }
+    }
+
+    private func statsValues(config: VideoConfig) -> StatsOverlay.Values {
+        StatsOverlay.Values(
+            config: config, stats: model.stats, agentStats: model.agentStats, roundTrip: model.roundTrip,
+            receivedBitrate: model.receivedBitrate, displayedFps: model.displayedFps, inputStats: model.inputStats,
+            timeline: model.timeline, fellBackToH264: model.fellBackToH264)
     }
 
     private var inputModeSymbol: String {
@@ -208,31 +219,5 @@ struct SessionView: View {
         case .ended: .orange
         default: .secondary
         }
-    }
-}
-
-private struct StatsOverlay: View {
-    let config: VideoConfig
-    let stats: ClientStats?
-    let roundTrip: RoundTrip?
-    let inputStats: (sent: UInt32, lag: UInt32)?
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(verbatim: "\(config.width)×\(config.height) · \(config.fps) fps · H.264")
-            if let roundTrip {
-                Text("RTT \(roundTrip.smoothedRttMs, format: .number.precision(.fractionLength(0))) ms")
-            }
-            if let stats {
-                Text("Latency \(stats.latencyMs, format: .number.precision(.fractionLength(0))) ms · \(stats.framesDisplayed) frames")
-            }
-            if let inputStats {
-                Text("Input \(inputStats.sent) sent · \(inputStats.lag) unapplied")
-            }
-        }
-        .font(.caption.monospacedDigit())
-        .foregroundStyle(.white)
-        .padding(8)
-        .background(.black.opacity(0.5), in: .rect(cornerRadius: 8))
     }
 }
