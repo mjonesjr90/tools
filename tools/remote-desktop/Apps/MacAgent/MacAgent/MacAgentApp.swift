@@ -12,7 +12,8 @@ struct MacAgentApp: App {
     init() {
         let model = AgentModel()
         _model = State(initialValue: model)
-        let controller = AgentController(model: model)
+        let pasteboard = MacPasteboard(includesPrivateItems: ClipboardSettings.includesPrivateItems)
+        let controller = AgentController(model: model, pasteboard: pasteboard)
         self.controller = controller
         // Owner decision M3 Q4: the remembered Listening switch, else on once a device is paired.
         // `-rd.listenAtLaunch YES` forces it on for testing.
@@ -109,6 +110,20 @@ struct AgentMenu: View {
         }
     }
 
+    private var shareClipboard: Binding<Bool> {
+        Binding { model.shareClipboard } set: { on in
+            model.shareClipboard = on
+            Task { await controller.setClipboardEnabled(on) }
+        }
+    }
+
+    private var includePrivateItems: Binding<Bool> {
+        Binding { model.clipboardIncludesPrivate } set: { on in
+            model.clipboardIncludesPrivate = on
+            controller.pasteboard.includesPrivateItems = on
+        }
+    }
+
     private var requireIdentityCheck: Binding<Bool> {
         Binding { model.requireIdentityCheck } set: { on in
             model.requireIdentityCheck = on
@@ -139,8 +154,15 @@ struct AgentMenu: View {
         if let stats = model.stats {
             Text(stats)
         }
+        if let clipboard = model.clipboardLine {
+            Text(clipboard)
+        }
         Toggle("Listening", isOn: isListening)
         Toggle("Allow Control", isOn: allowControl)
+        Toggle("Share Clipboard", isOn: shareClipboard)
+        Toggle("Include Private Items in Clipboard", isOn: includePrivateItems)
+            .disabled(!model.shareClipboard)
+            .help("Passwords and other copies that apps mark as concealed or transient")
         Divider()
         Button("Pair New Device…") {
             NSApplication.shared.activate()

@@ -46,6 +46,10 @@ actor AgentController {
     private var viewerStats: String?
     private var streamCodec = "h264"
     private let rateLog = RateLog.isRequested ? RateLog() : nil
+    /// The general pasteboard (M7). Given to the session of the one viewer that is not refused as busy.
+    nonisolated let pasteboard: MacPasteboard
+    /// The menu's *Share Clipboard* switch.
+    private var clipboardEnabled = ClipboardSettings.share
 
     private struct Core {
         let identity: DeviceIdentity
@@ -59,8 +63,9 @@ actor AgentController {
     private static let listeningKey = "rd.listening"
     private static let requireIdentityKey = "rd.requireTailscaleIdentity"
 
-    init(model: AgentModel) {
+    init(model: AgentModel, pasteboard: MacPasteboard) {
         self.model = model
+        self.pasteboard = pasteboard
     }
 
     // MARK: - Setup
@@ -285,8 +290,10 @@ actor AgentController {
             source: busy ? nil : screenSource,
             inputSink: busy ? nil : inputSink,
             cursorShapes: busy ? nil : cursorShapes,
+            clipboard: busy ? nil : pasteboard,
             isBusy: { busy })
         if !busy {
+            if !clipboardEnabled { await session.setClipboardEnabled(false) }
             self.session = session
             sessionDevice = device
             sessionStarted = .now
@@ -313,6 +320,12 @@ actor AgentController {
                 await self.show(stats)
             }
         }
+        let clipboard = Task {
+            guard !busy else { return }
+            for await event in session.clipboardEvents {
+                await self.show(event, device: device.name)
+            }
+        }
         let paths = Task {
             guard !busy, let address = connection.remoteAddress else { return }
             await self.followPath(of: address, device: device, session: session)
@@ -321,6 +334,7 @@ actor AgentController {
         await events.value
         rates.cancel()
         paths.cancel()
+        clipboard.cancel()
         if !busy, let rate = await session.videoRate {
             goodBitrates[Self.rateKey(device, lastPaths[device.fingerprint])] = rate.bitrate
         }
@@ -343,6 +357,7 @@ actor AgentController {
                 $0.viewer = nil
                 $0.connectedSince = nil
                 $0.stats = nil
+                $0.clipboardBlocked = nil
             }
         }
     }
@@ -439,6 +454,61 @@ actor AgentController {
     private func publishStats() async {
         let line = [linkStats, viewerStats].compactMap(\.self).joined(separator: "\n")
         await update { $0.stats = line.isEmpty ? nil : line }
+    }
+
+    // MARK: - Clipboard (M7-DESIGN §4.3)
+
+    /// The menu's *Share Clipboard* switch: off, the pasteboard is neither read nor written and the viewer is
+    /// told `"off"`. Persisted in `rd.clipboard`.
+    func setClipboardEnabled(_ on: Bool) async {
+        UserDefaults.standard.set(on, forKey: ClipboardSettings.shareKey)
+        clipboardEnabled = on
+        await session?.setClipboardEnabled(on)
+        if !on { await update { $0.clipboardBlocked = nil } }
+    }
+
+    /// The menu's line for what went where. Types and sizes only, never contents.
+    private func show(_ event: ClipboardEvent, device: String) async {
+        let time = Date.now.formatted(date: .omitted, time: .shortened)
+        let line: String?
+        switch event {
+        case .sent(let summary, let result):
+            log.info("clipboard sent \(summary.description, privacy: .public) \(result.rawValue, privacy: .public)")
+            switch result {
+            case .applied, .unchanged: line = "Clipboard: \(summary) → \(device), \(time)"
+            case .superseded: line = nil
+            case .tooLarge: line = "Clipboard: \(summary) too large for \(device), \(time)"
+            case .refused: line = "Clipboard: \(device) refused \(summary), \(time)"
+            default: line = "Clipboard: \(summary) not delivered to \(device), \(time)"
+            }
+        case .received(let summary):
+            log.info("clipboard received \(summary.description, privacy: .public)")
+            line = "Clipboard: \(summary) ← \(device), \(time)"
+        case .notSent(let skip):
+            log.info("clipboard not sent: \(String(describing: skip), privacy: .public)")
+            switch skip {
+            case .concealed, .transient: line = "Clipboard: private item not sent, \(time)"
+            case .files: line = "Clipboard: file copies are not shared yet, \(time)"
+            case .remote: line = "Clipboard: Universal Clipboard item not sent, \(time)"
+            case .tooLarge: line = "Clipboard: too large to send, \(time)"
+            }
+        case .requestFailed, .status:
+            line = nil
+        }
+        guard let line else { return }
+        await update { $0.clipboardLast = line }
+    }
+
+    /// While a viewer is connected: whether macOS lets the agent read the pasteboard (R2).
+    private func refreshClipboardStatus() async {
+        guard session != nil, clipboardEnabled else { return }
+        let status = await pasteboard.status()
+        let blocked: String? = switch status.reason {
+        case ClipboardStatus.reasonDenied: "Clipboard: macOS is blocking access"
+        case ClipboardStatus.reasonAsk: "Clipboard: macOS asks before each read"
+        default: nil
+        }
+        await update { if $0.clipboardBlocked != blocked { $0.clipboardBlocked = blocked } }
     }
 
     // MARK: - Pairing, revoke, Disconnect All
@@ -556,6 +626,7 @@ actor AgentController {
         if inputSink.status != before, let session {
             await session.refreshInputStatus()
         }
+        await refreshClipboardStatus()
     }
 
     /// `CGSSessionScreenIsLocked` is undocumented (M2-DESIGN §3.7); absent means unlocked.
