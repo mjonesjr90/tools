@@ -66,6 +66,12 @@ enum SessionSettings {
     /// The Mac's copies arrive by themselves (`ClipboardPolicy.push`). On by default.
     static var clipboardFromMac: Bool { UserDefaults.standard.object(forKey: clipboardFromMacKey) as? Bool ?? true }
 
+    static let clipboardPasteOnMacKey = "rd.clipboardPasteOnMac"
+
+    /// The Paste button also presses ⌘V on the Mac, so the text lands at the Mac's cursor (owner, device test). On by
+    /// default; off, Paste only fills the Mac's clipboard.
+    static var clipboardPasteOnMac: Bool { UserDefaults.standard.object(forKey: clipboardPasteOnMacKey) as? Bool ?? true }
+
     /// Send this device's clipboard when the app comes back, if it changed (Q1: off by default).
     static var clipboardAutoSend: Bool { UserDefaults.standard.bool(forKey: clipboardAutoSendKey) }
 

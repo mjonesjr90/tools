@@ -1,6 +1,7 @@
 import Foundation
 import Observation
 import OSLog
+import RDInput
 import RDProtocol
 import RDSession
 import UIKit
@@ -30,6 +31,11 @@ final class SessionClipboard {
     private(set) var hasNewLocal = false
     /// A send or a request is on its way.
     private(set) var isBusy = false
+
+    /// Presses keys on the Mac (the session model's input path): Paste ends with ⌘V there.
+    @ObservationIgnored var sendInput: (InputEvent) -> Void = { _ in }
+    /// Whether the Mac can be controlled now (view-only otherwise): no ⌘V without it.
+    @ObservationIgnored var canControl: () -> Bool = { false }
 
     /// This device's pasteboard, as the session writes it.
     @ObservationIgnored let pasteboard = PhonePasteboard()
@@ -160,21 +166,29 @@ final class SessionClipboard {
         let load = PhonePasteboard.loadTask(providers: providers)
         isBusy = true
         Task {
-            await send(load.value, changeCount: count, force: true)
+            let delivered = await send(load.value, changeCount: count, force: true)
             isBusy = false
+            // Paste means paste: once the Mac holds it, ⌘V puts it at the Mac's cursor.
+            if delivered, SessionSettings.clipboardPasteOnMac, canControl() {
+                KeyChord.paste.events.forEach(sendInput)
+                note = Note(text: "Pasted on the Mac" + (note.map { " (\($0.text.replacingOccurrences(of: "Sent: ", with: "")))" } ?? ""),
+                            systemImage: "doc.on.clipboard")
+            }
         }
     }
 
     /// Fits what was read to the limits and sends it; the status line says how it went.
-    private func send(_ loaded: PhonePasteboard.Loaded, changeCount: Int, force: Bool) async {
+    /// - Returns: whether the Mac now holds it (applied, or already had it).
+    @discardableResult
+    private func send(_ loaded: PhonePasteboard.Loaded, changeCount: Int, force: Bool) async -> Bool {
         let full: ClipboardContent
         switch loaded {
         case .empty:
             note = Note(text: "Nothing to send: the clipboard has no text or image", systemImage: "clipboard")
-            return
+            return false
         case .denied:
             note = Note(text: "iOS didn't allow reading the clipboard. Paste still sends it.", systemImage: "hand.raised")
-            return
+            return false
         case .content(let content):
             full = content
         }
@@ -186,7 +200,7 @@ final class SessionClipboard {
         }
         guard let content = fitted.content else {
             note = Note(text: tooLarge.joined(separator: ", "), systemImage: "exclamationmark.triangle")
-            return
+            return false
         }
         droppedNote = tooLarge.isEmpty ? nil : tooLarge.joined(separator: ", ").lowercased()
         #if DEBUG
@@ -197,15 +211,17 @@ final class SessionClipboard {
             droppedNote = nil
             lastHandledCount = changeCount
             refresh()
-            return
+            return false
         }
         #endif
-        guard let session else { return }
+        guard let session else { return false }
         let result = await session.sendClipboard(content, changeCount: changeCount, limits: limits, force: force)
         if result == .applied || result == .unchanged {
             lastHandledCount = changeCount
             refresh()
+            return true
         }
+        return false
     }
 
     // MARK: Automatic send (step 7)

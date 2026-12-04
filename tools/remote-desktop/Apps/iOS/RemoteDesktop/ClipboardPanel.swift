@@ -19,6 +19,9 @@ struct ClipboardControl: View {
         .popover(isPresented: $showsPanel) {
             ClipboardPanel(clipboard: clipboard)
                 .presentationCompactAdaptation(.popover)
+                // Opaque: iOS only trusts the Paste button on a solid background; on see-through glass it falls
+                // back to the *Allow Paste* question (device test, M7 step 8).
+                .presentationBackground(Color(uiColor: .systemBackground))
         }
     }
 }
@@ -26,6 +29,7 @@ struct ClipboardControl: View {
 /// The panel: the system Paste button (never prompts), *Get Mac Clipboard*, and one status line.
 struct ClipboardPanel: View {
     let clipboard: SessionClipboard
+    @AppStorage(SessionSettings.clipboardPasteOnMacKey) private var pasteOnMac = true
 
     private static let pasteTypes: [UTType] = [.utf8PlainText, .plainText, .rtf, .png, .jpeg, .image]
 
@@ -43,11 +47,13 @@ struct ClipboardPanel: View {
                 }
                 .labelStyle(.titleAndIcon)
                 .disabled(clipboard.isBusy || clipboard.agentStatus?.canWrite == false)
-                Text("Send this device's clipboard to the Mac")
+                Text(pasteOnMac ? "Paste this device's clipboard at the Mac's cursor" : "Send this device's clipboard to the Mac")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
+            Toggle("Also Press ⌘V on the Mac", isOn: $pasteOnMac)
+                .font(.footnote)
             Button("Get Mac Clipboard", systemImage: "arrow.down.doc", action: clipboard.requestMacClipboard)
                 .buttonStyle(.bordered)
                 .disabled(clipboard.agentStatus?.canRead == false)

@@ -233,6 +233,8 @@ final class SessionModel {
             configuration: configuration,
             clipboard: clipboard.pasteboard)
         self.session = session
+        clipboard.sendInput = { [weak self] in self?.send($0) }
+        clipboard.canControl = { [weak self] in self?.canControl ?? false }
         clipboard.attach(session)
         let network = self.network
         Task { await session.setNetwork(network.kind, constrained: network.constrained) }

@@ -590,3 +590,14 @@ row; the Paste button inside the popover pastes with no prompt (the demo session
 deployed with `scripts/deploy-agent.sh`: video self-test and `CLIPBOARD RESULT pass checks=11/11`. One full
 `swift test` run under load failed `ClipboardSessionTests.privateAndEmptyCopiesStayOnTheMac` with `.timedOut`;
 it passes alone and on reruns (watch on CI).
+
+**Device test, round 1 (owner).** Mac → phone works. Phone → Mac put the text on the Mac's clipboard, but the
+owner expected it at the Mac's cursor, and iOS asked *Allow Paste?* even though the Paste button was used.
+Changes:
+
+- Paste now also presses ⌘V on the Mac once the Mac holds the copy (owner's choice). A panel switch, *Also Press
+  ⌘V on the Mac* (on by default, `rd.clipboardPasteOnMac`), turns that off; it is a switch rather than a second
+  button because the system Paste button's label can't be changed. No ⌘V in view-only sessions.
+- The popover now has a solid background. iOS seems to distrust the Paste button on see-through glass and falls
+  back to the prompt. This is not confirmed on a device yet. If the prompt stays, *Settings › Remote Desktop ›
+  Paste from Other Apps › Allow* removes it.

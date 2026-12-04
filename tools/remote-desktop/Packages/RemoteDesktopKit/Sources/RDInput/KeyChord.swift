@@ -29,6 +29,8 @@ public struct KeyChord: Sendable, Hashable {
     public static let appWindows = KeyChord(.control, .downArrow)
     public static let spaceLeft = KeyChord(.control, .leftArrow)
     public static let spaceRight = KeyChord(.control, .rightArrow)
+    /// ⌘V: the clipboard panel's Paste ends with it on the Mac (M7).
+    public static let paste = KeyChord(.command, .ansiV)
     public static let quit = KeyChord(.command, .ansiQ)
     public static let closeWindow = KeyChord(.command, .ansiW)
     public static let hide = KeyChord(.command, .ansiH)
