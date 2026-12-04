@@ -4,7 +4,7 @@ The iOS app goes to the owner's devices through TestFlight. The owner decided on
 
 ## One-time setup (owner)
 
-1. App Store Connect → Apps → + → New App. Platform iOS, bundle ID `com.malcomjones.remotedesktop`, SKU `remotedesktop-ios`. The name has to be unique in the store, and it can be changed later.
+1. App Store Connect → Apps → + → New App (done 2026-12-04 as **Tandem Remote Desktop**, iOS only). Platform iOS, bundle ID `com.malcomjones.remotedesktop`, SKU `remotedesktop-ios`. The name has to be unique in the store, and it can be changed later.
 2. After the first upload has processed: TestFlight → Internal Testing → + → add yourself, then add the build.
 3. On the iPhone and iPad: install TestFlight and accept the invite.
 
