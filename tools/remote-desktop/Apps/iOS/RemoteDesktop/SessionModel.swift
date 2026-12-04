@@ -209,7 +209,7 @@ final class SessionModel {
                 viewportController.setSizes(video: viewport.videoSize, view: Self.screenBounds)
             }
             let (maxWidth, maxHeight) = VideoSizePolicy.box(
-                viewSize: viewport.viewSize, screenScale: Self.screenScale, zoom: 1, native: nil)
+                viewSize: viewport.viewSize, screenScale: screenScale, zoom: 1, native: nil)
             // An agent from before M4 ignores `codec` and sends H.264; the sink follows whatever arrives.
             // The pointer is drawn here (§5): an agent that can't leave it out of the picture says so in
             // `VideoConfig.cursor`, and an M3 agent ignores the field.
@@ -340,10 +340,13 @@ final class SessionModel {
         inputEventsSent += 1
     }
 
-    /// The size of the view the picture is aspect-fitted into. The video box follows 400 ms after it settles.
-    func setViewSize(_ size: CGSize) {
-        guard size != viewport.viewSize, size.isUsable else { return }
-        viewportController.setSizes(video: viewport.videoSize, view: size)
+    /// The size of the rectangle the picture is aspect-fitted into (M5-DESIGN §3.3: `ScreenPlacement`'s content
+    /// rectangle), and the display scale of the screen it is on. The video box follows 400 ms after they settle.
+    func setViewSize(_ size: CGSize, scale: CGFloat) {
+        let scaleChanged = scale > 0 && scale.isFinite && scale != viewScale
+        if scaleChanged { viewScale = scale }
+        guard size.isUsable, size != viewport.viewSize || scaleChanged else { return }
+        if size != viewport.viewSize { viewportController.setSizes(video: viewport.videoSize, view: size) }
         scheduleVideoUpdate()
     }
 
@@ -369,7 +372,7 @@ final class SessionModel {
         // more than the 1.5 step (§13 R7).
         var zoom: CGFloat = native == nil ? 1 : viewport.zoom
         if network.kind == NetworkKind.cellular { zoom = min(zoom, 1.5) }
-        let box = VideoSizePolicy.box(viewSize: viewport.viewSize, screenScale: Self.screenScale, zoom: zoom, native: native)
+        let box = VideoSizePolicy.box(viewSize: viewport.viewSize, screenScale: screenScale, zoom: zoom, native: native)
         request.maxWidth = box.maxWidth
         request.maxHeight = box.maxHeight
         return request
@@ -525,16 +528,26 @@ final class SessionModel {
         return configuration
     }
 
-    /// A pinch from either touch view. Trackpad mode zooms about the pointer (what is being looked at),
-    /// direct touch about the fingers, panning with them.
-    func pinch(_ output: TrackpadOutput) {
+    /// What a pinch zooms about.
+    enum PinchAnchor {
+        /// The Mac's pointer (what is being looked at), or the picture's centre before the pointer is known.
+        /// For trackpads, whose touch points are not on the picture: the screen's in trackpad mode, and the deck's.
+        case pointer
+        /// The fingers, panning with them: direct touch, whose points are the picture's.
+        case fingers
+    }
+
+    /// A pinch from a touch view.
+    func pinch(_ output: TrackpadOutput, anchor: PinchAnchor) {
         switch output {
-        case .pinch(let scale, let anchor, let translation):
+        case .pinch(let scale, let fingers, let translation):
             var controller = viewportController
-            if inputMode == .trackpad, let pointer = pointerViewPoint {
-                controller.pinch(scale: scale, anchor: pointer, translation: .zero)
-            } else {
-                controller.pinch(scale: scale, anchor: anchor, translation: translation)
+            switch anchor {
+            case .pointer:
+                let centre = CGPoint(x: viewport.viewSize.width / 2, y: viewport.viewSize.height / 2)
+                controller.pinch(scale: scale, anchor: pointerViewPoint ?? centre, translation: .zero)
+            case .fingers:
+                controller.pinch(scale: scale, anchor: fingers, translation: translation)
             }
             setViewport(controller)
         case .pinchEnded:
@@ -878,8 +891,18 @@ final class SessionModel {
         UIApplication.shared.connectedScenes.compactMap { ($0 as? UIWindowScene)?.screen }.first
     }
 
-    /// Device pixels per point (§6: `nativeScale`, which is what the panel really has).
-    private static var screenScale: CGFloat { screen?.nativeScale ?? 3 }
+    /// The display scale of the screen the session view is on, from the view (M5-DESIGN §3.3): on the iPhone Duo
+    /// `UIScreen.main` can describe the other display.
+    @ObservationIgnored private var viewScale: CGFloat?
+
+    /// Device pixels per point (M4 §6: `nativeScale`, which is what the panel really has). The scene's screen
+    /// gives it while its scale is the view's; otherwise the view's scale.
+    private var screenScale: CGFloat {
+        let screen = Self.screen
+        guard let viewScale else { return screen?.nativeScale ?? 3 }
+        if let screen, screen.scale == viewScale { return screen.nativeScale }
+        return viewScale
+    }
 
     /// The session view's size before it has laid out: it is full screen.
     private static var screenBounds: CGSize {

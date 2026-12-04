@@ -33,7 +33,7 @@ struct SessionView: View {
                 }
                 .animation(.snappy, value: showsKeyboard)
             } secondary: {
-                screen(config: config)
+                RemoteScreenView(model: model, config: config, capturesKeyboard: !showsTuning, hidesStats: showsKeyboard)
             }
             .arrangementViewStyle(.overlay)
             .background(.black, ignoresSafeAreaEdges: .all)
@@ -51,37 +51,6 @@ struct SessionView: View {
                 .presentationDetents([.medium, .large])
             }
         }
-    }
-
-    private func screen(config: VideoConfig) -> some View {
-        RemoteScreenView(model: model, capturesKeyboard: !showsTuning)
-            .ignoresSafeArea()
-            // Each overlay reads its fast-changing state inside `Isolated`, so a stats tick or input-status
-            // change re-renders only that overlay, not this view and its toolbar: an open menu would
-            // otherwise be rebuilt every second and flicker.
-            .overlay(alignment: .top) { Isolated {
-                if let badge = model.badge {
-                    Label(badge, systemImage: "arrow.triangle.2.circlepath")
-                        .font(.footnote.bold())
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 6)
-                        .background(.thinMaterial, in: .capsule)
-                        .padding(.top, 4)
-                        .allowsHitTesting(false)
-                        .symbolEffect(.rotate, options: .repeat(.continuous))
-                } else {
-                    inputBanner
-                }
-            } }
-            .overlay(alignment: .bottomLeading) {
-                if !showsKeyboard, model.statsDisplay != .off {
-                    Isolated {
-                        StatsOverlay(values: statsValues(config: config), detailed: model.statsDisplay == .detailed)
-                    }
-                    .padding()
-                    .allowsHitTesting(false)
-                }
-            }
     }
 
     @ToolbarContentBuilder
@@ -119,48 +88,8 @@ struct SessionView: View {
         }
     }
 
-    private func statsValues(config: VideoConfig) -> StatsOverlay.Values {
-        StatsOverlay.Values(
-            config: config, stats: model.stats, agentStats: model.agentStats, roundTrip: model.roundTrip,
-            receivedBitrate: model.receivedBitrate, displayedFps: model.displayedFps, inputStats: model.inputStats,
-            timeline: model.timeline, network: model.network.kind, constrained: model.network.constrained,
-            fellBackToH264: model.fellBackToH264)
-    }
-
     private var inputModeSymbol: String {
         model.inputMode == .trackpad ? "rectangle.and.hand.point.up.left" : "hand.point.up.left"
-    }
-
-    /// "View only" when the Mac won't take input, and a lock badge while a password field has focus there.
-    @ViewBuilder
-    private var inputBanner: some View {
-        if let message = viewOnlyMessage {
-            Label(message, systemImage: "eye")
-                .font(.footnote)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
-                .background(.thinMaterial, in: .capsule)
-                .padding(.top, 4)
-                .allowsHitTesting(false)
-        } else if model.inputStatus?.secureInput == true {
-            Label("Secure input on the Mac", systemImage: "lock.fill")
-                .font(.footnote)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
-                .background(.thinMaterial, in: .capsule)
-                .padding(.top, 4)
-                .allowsHitTesting(false)
-        }
-    }
-
-    private var viewOnlyMessage: String? {
-        guard let status = model.inputStatus else { return "View only: the Mac agent doesn't accept input" }
-        if status.enabled { return nil }
-        switch status.reason {
-        case .accessibilityDenied: return "View only: allow Accessibility for Remote Desktop Agent on the Mac"
-        case .disabled: return "View only: control is switched off on the Mac"
-        default: return "View only"
-        }
     }
 
     private var status: some View {
@@ -254,12 +183,4 @@ struct SessionView: View {
         default: .secondary
         }
     }
-}
-
-/// Runs `content` in its own body, so the observable state it reads invalidates only this view and not the
-/// view that contains it.
-private struct Isolated<Content: View>: View {
-    @ViewBuilder let content: () -> Content
-
-    var body: some View { content() }
 }
