@@ -1030,3 +1030,11 @@ archive changes; they are not part of these steps.
 - **Fit** (toolbar, only while zoomed) resets the zoom.
 - Zoom-step re-request (§6 item 3): 400 ms after the fingers lift, the box uses the zoom, **only from an agent that sends its native size** (an M3 agent's picture is simply magnified). On cellular the zoom used for the box is capped at 1.5 (R7, without the "unless the link holds its target" part).
 - Untested until the device: everything with touches (pinch vs. scroll, the feel of follow-the-pointer, detail after the re-request). Checked: build; the geometry is `ViewportController`'s, covered by the package tests.
+
+**Step 18 (iOS: local cursor).**
+- The hello lists `"cursor"` and every `StartVideo` asks for `cursor: "local"`. The pointer is drawn only while `ClientSession.isCursorLocal` (the agent's `VideoConfig.cursor == "local"` for this epoch), so an M3 agent, or an M4 agent without a shape source, keeps the pointer in the video and nothing is drawn twice.
+- `CursorLayerView`: a `CALayer` moved from a `CADisplayLink` (`FrameTicker`) with actions off, at the predicted position minus the hot spot. Size: image points × `max(pictureScale, 0.6)`, `pictureScale` = picture width in view points ÷ `displayWidthPoints` (without that field, the picture's pixels ÷ 2). Hidden while the Mac's pointer is on another display or the position is unknown.
+- Shapes: `cursorShape(id)` decoded with ImageIO; the last decoded shape is kept and compared, so a reused ID with a new image is decoded again. ID 0 or a shape that never arrived: the built-in arrow.
+- Deviation: the arrow is drawn in code (a macOS-style black arrow with a white outline, 17 × 25 pt at 2×, hot spot at the tip), not an asset in `Assets.xcassets`.
+- Deviation: in direct touch the pointer is drawn the whole time; the predictor puts it under the finger at the touch (the newest unacknowledged absolute move), so "only after the first report following a touch" was left out. Revisit if it flickers on the device.
+- Untested until the device: everything visible (prediction feel, shapes from the Mac, pointer size at each zoom). Checked: build, and the arrow's outline rendered offscreen on this Mac.

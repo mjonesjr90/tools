@@ -189,7 +189,8 @@ final class SessionModel {
             deviceName: device.name, deviceModel: device.model,
             appVersion: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0",
             capabilities: Capabilities(videoCodecs: codecs, maxVideoWidth: 3840, maxVideoHeight: 2160, maxFps: fps,
-                                      features: [Capabilities.inputFeature, Capabilities.agentStatsFeature]))
+                                      features: [Capabilities.inputFeature, Capabilities.agentStatsFeature,
+                                                 Capabilities.cursorFeature]))
         let request: StartVideo
         if var last = lastVideoRequest {
             // Reconnecting: the same request, under today's ceiling.
@@ -204,8 +205,11 @@ final class SessionModel {
             let (maxWidth, maxHeight) = VideoSizePolicy.box(
                 viewSize: viewport.viewSize, screenScale: Self.screenScale, zoom: 1, native: nil)
             // An agent from before M4 ignores `codec` and sends H.264; the sink follows whatever arrives.
+            // The pointer is drawn here (§5): an agent that can't leave it out of the picture says so in
+            // `VideoConfig.cursor`, and an M3 agent ignores the field.
             request = StartVideo(codec: fellBackToH264 ? VideoCodec.h264.rawValue : codecs[0], maxWidth: maxWidth,
-                                 maxHeight: maxHeight, fps: fps, maxBitrate: Self.maxBitrate(for: network))
+                                 maxHeight: maxHeight, fps: fps, cursor: StartVideo.cursorLocal,
+                                 maxBitrate: Self.maxBitrate(for: network))
         }
         lastVideoRequest = request
         let session = ClientSession(
@@ -565,6 +569,23 @@ final class SessionModel {
         var controller = viewportController
         controller.follow(x: cursor.x, y: cursor.y)
         setViewport(controller)
+    }
+
+    // MARK: Local cursor (M4-DESIGN §5)
+
+    /// The pointer to draw this frame: only while the stream leaves it out, it is on the streamed display, and
+    /// its position is known. Read once per display frame by `CursorLayerView`.
+    var pointerDrawing: PointerDrawing? {
+        guard let session, session.isCursorLocal, let cursor = session.cursor, cursor.visible,
+            case .streaming(_, let config) = phase
+        else { return nil }
+        let rect = viewport.pictureRect
+        guard rect.width > 0 else { return nil }
+        // Without the display's point size, take the picture's pixels as 2× points (every Retina Mac).
+        let points = CGFloat(config.displayWidthPoints ?? max(config.width / 2, 1))
+        return PointerDrawing(
+            cursor: cursor, shape: cursor.shapeID == 0 ? nil : session.cursorShape(cursor.shapeID),
+            pictureRect: rect, pictureScale: rect.width / points)
     }
 
     /// The live stream, or the last one while reconnecting or resuming.
