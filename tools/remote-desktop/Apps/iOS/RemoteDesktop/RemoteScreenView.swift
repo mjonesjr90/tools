@@ -15,11 +15,11 @@ struct RemoteScreenView: View {
             VideoDisplayView(layer: model.displayLayer, pictureRect: model.viewport.pictureRect)
             switch model.inputMode {
             case .trackpad:
-                RemoteTrackpadView(configuration: model.trackpadConfiguration, isEnabled: model.canControl,
-                                   onInput: model.send)
+                RemoteTrackpadView(configuration: model.inputConfiguration, isEnabled: model.canControl,
+                                   onInput: model.send, onPinch: model.pinch)
             case .direct:
-                DirectTouchView(viewport: model.viewport, epoch: model.videoEpoch, configuration: model.trackpadConfiguration,
-                                isEnabled: model.canControl, onInput: model.send)
+                DirectTouchView(viewport: model.viewport, epoch: model.videoEpoch, configuration: model.inputConfiguration,
+                                isEnabled: model.canControl, onInput: model.send, onPinch: model.pinch)
             }
         }
         .onGeometryChange(for: CGSize.self) { $0.size } action: { model.setViewSize($0) }

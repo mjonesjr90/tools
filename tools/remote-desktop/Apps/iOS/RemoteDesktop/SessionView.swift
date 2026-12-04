@@ -73,6 +73,9 @@ struct SessionView: View {
             Button("Disconnect", systemImage: "xmark", role: .close, action: close)
         }
         ToolbarItemGroup(placement: .primaryAction) {
+            if model.isZoomed {
+                Button("Fit", systemImage: "arrow.down.right.and.arrow.up.left", action: model.fitToView)
+            }
             Menu("Input Mode", systemImage: inputModeSymbol) {
                 Picker("Input Mode", selection: Binding(get: { model.inputMode }, set: { model.inputMode = $0 })) {
                     Label("Trackpad", systemImage: "rectangle.and.hand.point.up.left").tag(SessionModel.InputMode.trackpad)

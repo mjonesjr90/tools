@@ -34,6 +34,7 @@ final class SessionModel {
         didSet {
             UserDefaults.standard.set(inputMode.rawValue, forKey: "rd.inputMode")
             if oldValue != inputMode { send(.releaseAll) }
+            updateFollowing()
         }
     }
     /// Whether the Mac accepts input, and why not. `nil` until the agent says (or if it predates M2).
@@ -42,8 +43,18 @@ final class SessionModel {
     @ObservationIgnored private(set) var cursor: CursorReport?
     /// Set when the Mac could not start video; the session stays connected so Retry needs no reconnect.
     private(set) var videoFailed: VideoFailed?
-    /// Maps view points on the picture to normalized Mac display coordinates (direct touch, M4 cursor).
-    private(set) var viewport = ViewportMapping(videoSize: CGSize(width: 16, height: 10), viewSize: .zero)
+    /// Pinch-zoom and panning (M4-DESIGN §7). Its `mapping` is `viewport`.
+    private(set) var viewportController: ViewportController = {
+        var controller = ViewportController()
+        controller.setSizes(video: CGSize(width: 16, height: 10), view: .zero)
+        return controller
+    }()
+    /// Maps view points on the picture to normalized Mac display coordinates (direct touch, M4 cursor), and
+    /// places the picture.
+    var viewport: ViewportMapping { viewportController.mapping }
+    var isZoomed: Bool { viewportController.isZoomed }
+    /// Pans the zoomed picture after the pointer in trackpad mode, every display frame.
+    @ObservationIgnored private lazy var followTicker = FrameTicker { [weak self] in self?.followCursor() }
     /// Input events handed to the session. Not observed: it changes at touch rate.
     @ObservationIgnored private(set) var inputEventsSent = 0
     /// For the stats overlay, refreshed with the video stats (1 Hz): wire events sent and how many the Mac
@@ -143,6 +154,7 @@ final class SessionModel {
         reconnectPolicy = ReconnectPolicy()
         lostAt = nil
         phase = .connecting
+        viewportController.reset()
         sink.flush(removingImage: true)
         startNetworkMonitor()
         startSession()
@@ -186,7 +198,9 @@ final class SessionModel {
         } else {
             // The Mac's native size isn't known yet: ask for the view's pixels (the session is full screen), long
             // side first. Once the first `videoConfig` says what the display is, the box becomes the picture (§6).
-            if !viewport.viewSize.isUsable { viewport.viewSize = Self.screenBounds }
+            if !viewport.viewSize.isUsable {
+                viewportController.setSizes(video: viewport.videoSize, view: Self.screenBounds)
+            }
             let (maxWidth, maxHeight) = VideoSizePolicy.box(
                 viewSize: viewport.viewSize, screenScale: Self.screenScale, zoom: 1, native: nil)
             // An agent from before M4 ignores `codec` and sends H.264; the sink follows whatever arrives.
@@ -316,7 +330,7 @@ final class SessionModel {
     /// The size of the view the picture is aspect-fitted into. The video box follows 400 ms after it settles.
     func setViewSize(_ size: CGSize) {
         guard size != viewport.viewSize, size.isUsable else { return }
-        viewport.viewSize = size
+        viewportController.setSizes(video: viewport.videoSize, view: size)
         scheduleVideoUpdate()
     }
 
@@ -338,7 +352,11 @@ final class SessionModel {
         // An agent from before M4 ignores the ceiling: don't restart its stream for it.
         if agentFeatures.contains(Capabilities.stopVideoFeature) { request.maxBitrate = Self.maxBitrate(for: network) }
         guard viewport.viewSize.isUsable else { return request }
-        let box = VideoSizePolicy.box(viewSize: viewport.viewSize, screenScale: Self.screenScale, zoom: 1, native: native)
+        // More pixels when zoomed in (§6 item 3), only from an agent that says how many it has; on cellular no
+        // more than the 1.5 step (§13 R7).
+        var zoom: CGFloat = native == nil ? 1 : viewport.zoom
+        if network.kind == NetworkKind.cellular { zoom = min(zoom, 1.5) }
+        let box = VideoSizePolicy.box(viewSize: viewport.viewSize, screenScale: Self.screenScale, zoom: zoom, native: native)
         request.maxWidth = box.maxWidth
         request.maxHeight = box.maxHeight
         return request
@@ -376,6 +394,7 @@ final class SessionModel {
 
     func disconnect() {
         videoUpdateTask?.cancel()
+        followTicker.isRunning = false
         reconnectTask?.cancel()
         reconnectTask = nil
         networkTask?.cancel()
@@ -479,6 +498,75 @@ final class SessionModel {
         connect(to: host, identity: identity, fps: fps)
     }
 
+    // MARK: Pinch-zoom (M4-DESIGN §7)
+
+    /// The touch interpreters' configuration: the user's, with pinch on.
+    var inputConfiguration: TrackpadConfiguration {
+        var configuration = trackpadConfiguration
+        configuration.pinchEnabled = true
+        return configuration
+    }
+
+    /// A pinch from either touch view. Trackpad mode zooms about the pointer (what is being looked at),
+    /// direct touch about the fingers, panning with them.
+    func pinch(_ output: TrackpadOutput) {
+        switch output {
+        case .pinch(let scale, let anchor, let translation):
+            var controller = viewportController
+            if inputMode == .trackpad, let pointer = pointerViewPoint {
+                controller.pinch(scale: scale, anchor: pointer, translation: .zero)
+            } else {
+                controller.pinch(scale: scale, anchor: anchor, translation: translation)
+            }
+            setViewport(controller)
+        case .pinchEnded:
+            var controller = viewportController
+            controller.endGesture()
+            setViewport(controller)
+            updateFollowing()
+            // The stream follows the zoom step once the fingers are off (§6 item 3).
+            scheduleVideoUpdate()
+        case .input, .haptic:
+            break
+        }
+    }
+
+    /// Back to the whole picture (the Fit button).
+    func fitToView() {
+        var controller = viewportController
+        controller.reset()
+        setViewport(controller)
+        updateFollowing()
+        scheduleVideoUpdate()
+    }
+
+    /// Assigns only a real change, so a frame that changes nothing doesn't redraw the screen.
+    private func setViewport(_ controller: ViewportController) {
+        if controller != viewportController { viewportController = controller }
+    }
+
+    /// Where the Mac's pointer is in view points, predicted; `nil` before the first report.
+    var pointerViewPoint: CGPoint? {
+        guard let cursor = session?.cursor else { return nil }
+        let rect = viewport.pictureRect
+        guard rect.width > 0 else { return nil }
+        return CGPoint(x: rect.minX + CGFloat(cursor.x) * rect.width, y: rect.minY + CGFloat(cursor.y) * rect.height)
+    }
+
+    /// Follow the pointer only where it moves on its own: trackpad mode, zoomed in, streaming.
+    private func updateFollowing() {
+        var streaming = false
+        if case .streaming = phase { streaming = true }
+        followTicker.isRunning = streaming && inputMode == .trackpad && isZoomed
+    }
+
+    private func followCursor() {
+        guard let cursor = session?.cursor, cursor.visible else { return }
+        var controller = viewportController
+        controller.follow(x: cursor.x, y: cursor.y)
+        setViewport(controller)
+    }
+
     /// The live stream, or the last one while reconnecting or resuming.
     var shownStream: ShownStream? {
         if case .streaming(let agentName, let config) = phase { return ShownStream(agentName: agentName, config: config) }
@@ -515,6 +603,7 @@ final class SessionModel {
     }
 
     private func handle(_ event: ClientSession.Event) {
+        defer { if case .state = event { updateFollowing() } }
         switch event {
         case .roundTrip(let roundTrip):
             self.roundTrip = roundTrip
@@ -535,7 +624,9 @@ final class SessionModel {
             badge = nil
             lostAt = nil
             reconnectPolicy.succeeded()
-            viewport.videoSize = CGSize(width: config.width, height: config.height)
+            // A new epoch keeps the zoom and what is at the centre.
+            viewportController.setSizes(video: CGSize(width: config.width, height: config.height), view: viewport.viewSize)
+            updateFollowing()
             // The first config says how large the Mac's display is: the box can become the picture.
             scheduleVideoUpdate()
         case .inputStatus(let status):
