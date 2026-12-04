@@ -20,8 +20,15 @@ enum Samples {
         capabilities: Capabilities(maxVideoWidth: 2868, maxVideoHeight: 1320, maxFps: 60, features: ["datagrams", "input"]))
 
     static func agent(
-        handshakeTimeout: Duration = .seconds(5), inputWatchdogTimeout: Duration = .seconds(3)
+        handshakeTimeout: Duration = .seconds(5), inputWatchdogTimeout: Duration = .seconds(3),
+        statsInterval: Duration = .seconds(1)
     ) -> AgentSession.Configuration {
+        var configuration = base(handshakeTimeout: handshakeTimeout, inputWatchdogTimeout: inputWatchdogTimeout)
+        configuration.statsInterval = statsInterval
+        return configuration
+    }
+
+    private static func base(handshakeTimeout: Duration, inputWatchdogTimeout: Duration) -> AgentSession.Configuration {
         AgentSession.Configuration(
             agentName: "Test Mac", capabilities: capabilities, sessionID: "s-1", handshakeTimeout: handshakeTimeout,
             rejectGrace: .milliseconds(200), inputWatchdogTimeout: inputWatchdogTimeout,
@@ -74,16 +81,25 @@ actor FakeVideoSource: VideoSource {
     /// The most frames ever inside the current gate at once, sampled at each emit.
     private(set) var peakInFlight = 0
     private let failStart: Bool
+    private let displayPoints: (width: Int, height: Int)?
     private let startDelay: Duration?
     private let (keyframeSignal, keyframeContinuation) = AsyncStream<RequestKeyframe>.makeStream()
     private var frameContinuation: AsyncStream<EncodedFrame>.Continuation?
+    /// Every `setRate` the session made.
+    private(set) var rateChanges: [VideoRate] = []
+    /// What the "encoder" is set to: from the start request, then from `setRate`.
+    private(set) var currentRate = VideoRate(bitrate: 8_000_000, fps: 30)
+    private var pump: Task<Void, Never>?
+    private var needsKeyframe = true
 
     struct StartFailed: Error, VideoFailureConvertible {
         var videoFailure: VideoFailed { VideoFailed(code: .permissionDenied, message: "Screen Recording is off") }
     }
 
     /// - Parameter startDelay: How long `start` takes, like a real capture start-up.
-    init(failStart: Bool = false, startDelay: Duration? = nil) {
+    /// - Parameter displayPoints: Put into every `VideoConfig`, as the Mac source does from M4 on.
+    init(failStart: Bool = false, startDelay: Duration? = nil, displayPoints: (width: Int, height: Int)? = nil) {
+        self.displayPoints = displayPoints
         self.failStart = failStart
         self.startDelay = startDelay
     }
@@ -98,10 +114,45 @@ actor FakeVideoSource: VideoSource {
         let (frames, continuation) = AsyncStream<EncodedFrame>.makeStream()
         frameContinuation = continuation
         gates.append(gate)
+        needsKeyframe = true
+        currentRate = VideoRate(bitrate: request.maxBitrate ?? 8_000_000, fps: request.fps)
         let config = VideoConfig(
-            epoch: UInt8(startRequests.count - 1), width: request.maxWidth, height: request.maxHeight,
-            fps: request.fps, bitrate: 8_000_000, displayID: request.displayID ?? 1)
+            epoch: UInt8(startRequests.count - 1), codec: request.codec, width: request.maxWidth, height: request.maxHeight,
+            fps: request.fps, bitrate: currentRate.bitrate, displayID: request.displayID ?? 1,
+            displayWidthPoints: displayPoints?.width, displayHeightPoints: displayPoints?.height, cursor: request.cursor)
         return VideoStream(config: config, frames: frames)
+    }
+
+    func setRate(bitrate: Int, fps: Int) async {
+        currentRate = VideoRate(bitrate: bitrate, fps: fps)
+        rateChanges.append(currentRate)
+    }
+
+    /// Behaves like a busy screen from here on: emits frames in real time at the current frame
+    /// rate, each as large as the current bitrate allows (times `share`), through the gate.
+    func startPumping(share: Double = 1) {
+        pump?.cancel()
+        pump = Task { [weak self] in
+            var index = 0
+            while !Task.isCancelled {
+                guard let interval = await self?.pumpOne(index, share: share) else { return }
+                index += 1
+                try? await Task.sleep(for: interval)
+            }
+        }
+    }
+
+    func stopPumping() {
+        pump?.cancel()
+        pump = nil
+    }
+
+    private func pumpOne(_ index: Int, share: Double) -> Duration {
+        let size = Int(Double(currentRate.bitrate) * share / 8 / Double(currentRate.fps))
+        if frameContinuation != nil, emit(sourceFrame(index, keyframe: needsKeyframe, payloadSize: size)) {
+            needsKeyframe = false
+        }
+        return .seconds(1) / currentRate.fps
     }
 
     func requestKeyframe(_ request: RequestKeyframe) async {
@@ -111,6 +162,7 @@ actor FakeVideoSource: VideoSource {
 
     func stop() async {
         stopCount += 1
+        needsKeyframe = true
         frameContinuation?.finish()
         frameContinuation = nil
     }
@@ -165,14 +217,15 @@ struct Harness: Sendable {
 
     static func start(
         listenOn transport: any Transport, configuration: AgentSession.Configuration = Samples.agent(),
-        source: (any VideoSource)? = nil, inputSink: (any InputSink)? = nil, busy: Bool = false
+        source: (any VideoSource)? = nil, inputSink: (any InputSink)? = nil, cursorShapes: (any CursorShapeSource)? = nil,
+        busy: Bool = false
     ) async throws -> Harness {
         let listener = try await transport.listen(on: .loopback(port: 0))
         let agent = Task {
             for try await connection in listener.connections {
                 return AgentSession(
                     connection: connection, configuration: configuration, source: source, inputSink: inputSink,
-                    isBusy: { busy })
+                    cursorShapes: cursorShapes, isBusy: { busy })
             }
             throw TransportError.connectionClosed
         }
@@ -216,3 +269,32 @@ final class EventLog: Sendable {
 /// Upper bounds on wall-clock time stretch on CI (`CI` is set by GitHub Actions): shared runners stall for seconds
 /// at a time while the parallel tests run, which says nothing about the code under test.
 let ciSlack = ProcessInfo.processInfo.environment["CI"] == nil ? 1 : 5
+
+/// A `CursorShapeSource` a test sets by hand.
+final class FakeCursorShapes: CursorShapeSource {
+    private let state = Mutex<(image: CursorImage?, calls: Int)>((nil, 0))
+
+    init(_ image: CursorImage? = nil) { state.withLock { $0.image = image } }
+
+    var image: CursorImage? {
+        get { state.withLock { $0.image } }
+        set { state.withLock { $0.image = newValue } }
+    }
+
+    /// How often the session asked.
+    var calls: Int { state.withLock { $0.calls } }
+
+    func currentCursor() -> CursorImage? {
+        state.withLock {
+            $0.calls += 1
+            return $0.image
+        }
+    }
+
+    /// A made-up image: the bytes only have to differ per `index`.
+    static func image(_ index: Int, bytes: Int = 200) -> CursorImage {
+        CursorImage(
+            png: Data([0x89, 0x50, 0x4E, 0x47]) + Data(repeating: UInt8(truncatingIfNeeded: index), count: bytes) + Data("\(index)".utf8),
+            width: 32, height: 32, hotX: 4, hotY: 3, pixelsPerPoint: 2)
+    }
+}

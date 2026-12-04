@@ -44,9 +44,10 @@ import Testing
         #expect(sink.enqueue(H264Fixture.frame(3, keyframe: true)) == .displayed)
     }
 
-    @Test(.enabled(if: H264Encoder.isSupported, "needs a hardware H.264 encoder"))
-    func acceptsRealEncoderOutput() throws {
-        let frames = VideoTestSupport.frames(try VideoTestSupport.encode(count: 12, forceKeyframeAt: [6]))
+    @Test(arguments: VideoCodec.allCases)
+    func acceptsRealEncoderOutput(codec: VideoCodec) throws {
+        guard VideoEncoder.isSupported(codec) else { return }
+        let frames = VideoTestSupport.frames(try VideoTestSupport.encode(codec: codec, count: 12, forceKeyframeAt: [6]))
         try #require(frames.count == 12)
         let layer = AVSampleBufferDisplayLayer()
         let sink = VideoDisplaySink(layer: layer)
@@ -55,6 +56,24 @@ import Testing
         }
         #expect(sink.displayedCount == 12)
         #expect(sink.dimensions?.width == 640)
+        #expect(sink.codec == codec)
         #expect(layer.sampleBufferRenderer.status != .failed)
+    }
+
+    /// The agent may change codec between epochs (a reconnect, the "H.264 only" switch): the sink
+    /// follows at the keyframe, and refuses a delta frame of the other codec.
+    @Test func followsACodecSwitchAtAKeyframe() throws {
+        guard VideoEncoder.isSupported(.h264), VideoEncoder.isSupported(.hevc) else { return }
+        let h264 = VideoTestSupport.frames(try VideoTestSupport.encode(codec: .h264, count: 4))
+        let hevc = VideoTestSupport.frames(try VideoTestSupport.encode(codec: .hevc, count: 4, firstTimestamp: 2_000_000))
+        let sink = VideoDisplaySink(layer: AVSampleBufferDisplayLayer())
+        for frame in h264 { #expect(sink.enqueue(frame) == .displayed) }
+        #expect(sink.codec == .h264)
+        // A delta frame of the new codec before its keyframe cannot be decoded.
+        #expect(sink.enqueue(hevc[1]) == .needsKeyframe)
+        #expect(sink.isAwaitingKeyframe)
+        for frame in hevc { #expect(sink.enqueue(frame) == .displayed) }
+        #expect(sink.codec == .hevc)
+        #expect(sink.displayedCount == 8)
     }
 }

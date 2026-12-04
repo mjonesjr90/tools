@@ -11,8 +11,8 @@ struct SessionView: View {
     @State private var showsTuning = false
 
     var body: some View {
-        if case .streaming(let agentName, let config) = model.phase {
-            streaming(agentName: agentName, config: config)
+        if let stream = model.shownStream {
+            streaming(agentName: stream.agentName, config: stream.config)
         } else {
             status
         }
@@ -23,13 +23,30 @@ struct SessionView: View {
         NavigationStack {
             RemoteScreenView(model: model, capturesKeyboard: !showsTuning)
                 .ignoresSafeArea()
-                .overlay(alignment: .top) { inputBanner }
-                .overlay(alignment: .bottomLeading) {
-                    if !showsKeyboard {
-                        StatsOverlay(config: config, stats: model.stats, roundTrip: model.roundTrip,
-                                     inputStats: model.inputStats)
-                            .padding()
+                // Each overlay reads its fast-changing state inside `Isolated`, so a stats tick or input-status
+                // change re-renders only that overlay, not this view and its toolbar: an open menu would
+                // otherwise be rebuilt every second and flicker.
+                .overlay(alignment: .top) { Isolated {
+                    if let badge = model.badge {
+                        Label(badge, systemImage: "arrow.triangle.2.circlepath")
+                            .font(.footnote.bold())
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(.thinMaterial, in: .capsule)
+                            .padding(.top, 4)
                             .allowsHitTesting(false)
+                            .symbolEffect(.rotate, options: .repeat(.continuous))
+                    } else {
+                        inputBanner
+                    }
+                } }
+                .overlay(alignment: .bottomLeading) {
+                    if !showsKeyboard, model.statsDisplay != .off {
+                        Isolated {
+                            StatsOverlay(values: statsValues(config: config), detailed: model.statsDisplay == .detailed)
+                        }
+                        .padding()
+                        .allowsHitTesting(false)
                     }
                 }
                 .overlay(alignment: .bottom) {
@@ -61,6 +78,9 @@ struct SessionView: View {
             Button("Disconnect", systemImage: "xmark", role: .close, action: close)
         }
         ToolbarItemGroup(placement: .primaryAction) {
+            if model.isZoomed {
+                Button("Fit", systemImage: "arrow.down.right.and.arrow.up.left", action: model.fitToView)
+            }
             Menu("Input Mode", systemImage: inputModeSymbol) {
                 Picker("Input Mode", selection: Binding(get: { model.inputMode }, set: { model.inputMode = $0 })) {
                     Label("Trackpad", systemImage: "rectangle.and.hand.point.up.left").tag(SessionModel.InputMode.trackpad)
@@ -69,6 +89,11 @@ struct SessionView: View {
                 Toggle("Natural Scrolling", isOn: Binding(
                     get: { model.trackpadConfiguration.naturalScrolling },
                     set: { model.trackpadConfiguration.naturalScrolling = $0 }))
+                Picker("Statistics", systemImage: "gauge.with.dots.needle.33percent",
+                       selection: Binding(get: { model.statsDisplay }, set: { model.statsDisplay = $0 })) {
+                    ForEach(SessionSettings.StatsDisplay.allCases) { Text($0.title).tag($0) }
+                }
+                .pickerStyle(.menu)
             }
             Button(showsKeyboard ? "Hide Keyboard" : "Show Keyboard",
                    systemImage: showsKeyboard ? "keyboard.chevron.compact.down" : "keyboard") {
@@ -80,6 +105,14 @@ struct SessionView: View {
             Button("Trackpad Tuning", systemImage: "slider.horizontal.3") { showsTuning = true }
             #endif
         }
+    }
+
+    private func statsValues(config: VideoConfig) -> StatsOverlay.Values {
+        StatsOverlay.Values(
+            config: config, stats: model.stats, agentStats: model.agentStats, roundTrip: model.roundTrip,
+            receivedBitrate: model.receivedBitrate, displayedFps: model.displayedFps, inputStats: model.inputStats,
+            timeline: model.timeline, network: model.network.kind, constrained: model.network.constrained,
+            fellBackToH264: model.fellBackToH264)
     }
 
     private var inputModeSymbol: String {
@@ -211,28 +244,10 @@ struct SessionView: View {
     }
 }
 
-private struct StatsOverlay: View {
-    let config: VideoConfig
-    let stats: ClientStats?
-    let roundTrip: RoundTrip?
-    let inputStats: (sent: UInt32, lag: UInt32)?
+/// Runs `content` in its own body, so the observable state it reads invalidates only this view and not the
+/// view that contains it.
+private struct Isolated<Content: View>: View {
+    @ViewBuilder let content: () -> Content
 
-    var body: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(verbatim: "\(config.width)×\(config.height) · \(config.fps) fps · H.264")
-            if let roundTrip {
-                Text("RTT \(roundTrip.smoothedRttMs, format: .number.precision(.fractionLength(0))) ms")
-            }
-            if let stats {
-                Text("Latency \(stats.latencyMs, format: .number.precision(.fractionLength(0))) ms · \(stats.framesDisplayed) frames")
-            }
-            if let inputStats {
-                Text("Input \(inputStats.sent) sent · \(inputStats.lag) unapplied")
-            }
-        }
-        .font(.caption.monospacedDigit())
-        .foregroundStyle(.white)
-        .padding(8)
-        .background(.black.opacity(0.5), in: .rect(cornerRadius: 8))
-    }
+    var body: some View { content() }
 }

@@ -16,16 +16,16 @@ public enum SampleBufferError: Error, Equatable {
 /// Turns received `EncodedFrame`s into `CMSampleBuffer`s a decoder or display layer accepts.
 ///
 /// It remembers the format description built from the most recent keyframe's parameter sets,
-/// so feed it frames in order.
+/// so feed it frames in order. The codec is read from each frame (it travels in the frame
+/// header), so a stream may switch between H.264 and HEVC at any keyframe.
 public struct SampleBufferFactory {
-    public let codec: VideoCodec
+    /// The codec of the current format, once a keyframe has been seen.
+    public private(set) var codec: VideoCodec?
     /// The current format, once a keyframe has been seen.
     public private(set) var formatDescription: CMFormatDescription?
     private var parameterSets: [Data] = []
 
-    public init(codec: VideoCodec = .h264) {
-        self.codec = codec
-    }
+    public init() {}
 
     /// Video dimensions of the current format, if known.
     public var dimensions: (width: Int, height: Int)? {
@@ -40,10 +40,15 @@ public struct SampleBufferFactory {
         from frame: EncodedFrame, displayImmediately: Bool = true
     ) throws(SampleBufferError) -> CMSampleBuffer {
         guard !frame.payload.isEmpty else { throw .emptyPayload }
-        if !frame.parameterSets.isEmpty, frame.parameterSets != parameterSets || formatDescription == nil {
-            formatDescription = try Self.makeFormatDescription(codec: codec, parameterSets: frame.parameterSets)
+        if !frame.parameterSets.isEmpty,
+            frame.codec != codec || frame.parameterSets != parameterSets || formatDescription == nil
+        {
+            formatDescription = try Self.makeFormatDescription(codec: frame.codec, parameterSets: frame.parameterSets)
             parameterSets = frame.parameterSets
+            codec = frame.codec
         }
+        // A frame of another codec than the format describes can only be decoded from its keyframe on.
+        guard frame.codec == codec else { throw .missingFormatDescription }
         guard let formatDescription else { throw .missingFormatDescription }
 
         let blockBuffer = try Self.makeBlockBuffer(copying: frame.payload)
@@ -80,35 +85,42 @@ public struct SampleBufferFactory {
     static func makeFormatDescription(
         codec: VideoCodec, parameterSets: [Data]
     ) throws(SampleBufferError) -> CMFormatDescription {
-        switch codec {
-        case .h264:
-            guard parameterSets.count >= 2, parameterSets.allSatisfy({ !$0.isEmpty }) else {
-                throw .invalidParameterSets(status: 0)
-            }
-            // The C API wants parallel arrays of pointers and sizes, valid for the call.
-            let buffers = parameterSets.map { Array($0) }
-            var description: CMFormatDescription?
-            var status: OSStatus = noErr
-            func descend(_ index: Int, _ pointers: inout [UnsafePointer<UInt8>]) {
-                if index == buffers.count {
-                    let sizes = buffers.map(\.count)
+        // H.264: SPS, PPS. HEVC: VPS, SPS, PPS.
+        let minimum = codec == .h264 ? 2 : 3
+        guard parameterSets.count >= minimum, parameterSets.allSatisfy({ !$0.isEmpty }) else {
+            throw .invalidParameterSets(status: 0)
+        }
+        // The C API wants parallel arrays of pointers and sizes, valid for the call.
+        let buffers = parameterSets.map { Array($0) }
+        var description: CMFormatDescription?
+        var status: OSStatus = noErr
+        func descend(_ index: Int, _ pointers: inout [UnsafePointer<UInt8>]) {
+            if index == buffers.count {
+                let sizes = buffers.map(\.count)
+                switch codec {
+                case .h264:
                     status = CMVideoFormatDescriptionCreateFromH264ParameterSets(
                         allocator: kCFAllocatorDefault, parameterSetCount: buffers.count,
                         parameterSetPointers: pointers, parameterSetSizes: sizes, nalUnitHeaderLength: 4,
                         formatDescriptionOut: &description)
-                    return
+                case .hevc:
+                    status = CMVideoFormatDescriptionCreateFromHEVCParameterSets(
+                        allocator: kCFAllocatorDefault, parameterSetCount: buffers.count,
+                        parameterSetPointers: pointers, parameterSetSizes: sizes, nalUnitHeaderLength: 4,
+                        extensions: nil, formatDescriptionOut: &description)
                 }
-                buffers[index].withUnsafeBufferPointer { buffer in
-                    // Non-empty was checked above, so there is a base address.
-                    pointers.append(buffer.baseAddress!)
-                    descend(index + 1, &pointers)
-                }
+                return
             }
-            var pointers: [UnsafePointer<UInt8>] = []
-            descend(0, &pointers)
-            guard status == noErr, let description else { throw .invalidParameterSets(status: status) }
-            return description
+            buffers[index].withUnsafeBufferPointer { buffer in
+                // Non-empty was checked above, so there is a base address.
+                pointers.append(buffer.baseAddress!)
+                descend(index + 1, &pointers)
+            }
         }
+        var pointers: [UnsafePointer<UInt8>] = []
+        descend(0, &pointers)
+        guard status == noErr, let description else { throw .invalidParameterSets(status: status) }
+        return description
     }
 
     private static func makeBlockBuffer(copying data: Data) throws(SampleBufferError) -> CMBlockBuffer {
@@ -164,28 +176,34 @@ extension EncodedFrame {
         let microseconds = time.isValid ? CMTimeConvertScale(time, timescale: 1_000_000, method: .default).value : 0
         self.init(
             captureTimestamp: MediaTimestamp(microseconds: UInt64(max(microseconds, 0))), isKeyframe: isKeyframe,
-            parameterSets: parameterSets, payload: payload)
+            parameterSets: parameterSets, payload: payload, codec: codec)
     }
 
     static func parameterSets(of format: CMFormatDescription, codec: VideoCodec) throws(SampleBufferError) -> [Data] {
-        switch codec {
-        case .h264:
-            var count = 0
-            var status = CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
-                format, parameterSetIndex: 0, parameterSetPointerOut: nil, parameterSetSizeOut: nil,
-                parameterSetCountOut: &count, nalUnitHeaderLengthOut: nil)
-            guard status == noErr, count > 0 else { throw .unreadableEncoderOutput(status: status) }
-            var sets: [Data] = []
-            for index in 0..<count {
-                var pointer: UnsafePointer<UInt8>?
-                var size = 0
-                status = CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
-                    format, parameterSetIndex: index, parameterSetPointerOut: &pointer, parameterSetSizeOut: &size,
-                    parameterSetCountOut: nil, nalUnitHeaderLengthOut: nil)
-                guard status == noErr, let pointer, size > 0 else { throw .unreadableEncoderOutput(status: status) }
-                sets.append(Data(bytes: pointer, count: size))
+        func set(at index: Int, pointer: UnsafeMutablePointer<UnsafePointer<UInt8>?>?, size: UnsafeMutablePointer<Int>?,
+                 count: UnsafeMutablePointer<Int>?) -> OSStatus {
+            switch codec {
+            case .h264:
+                CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
+                    format, parameterSetIndex: index, parameterSetPointerOut: pointer, parameterSetSizeOut: size,
+                    parameterSetCountOut: count, nalUnitHeaderLengthOut: nil)
+            case .hevc:
+                CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(
+                    format, parameterSetIndex: index, parameterSetPointerOut: pointer, parameterSetSizeOut: size,
+                    parameterSetCountOut: count, nalUnitHeaderLengthOut: nil)
             }
-            return sets
         }
+        var count = 0
+        var status = set(at: 0, pointer: nil, size: nil, count: &count)
+        guard status == noErr, count > 0 else { throw .unreadableEncoderOutput(status: status) }
+        var sets: [Data] = []
+        for index in 0..<count {
+            var pointer: UnsafePointer<UInt8>?
+            var size = 0
+            status = set(at: index, pointer: &pointer, size: &size, count: nil)
+            guard status == noErr, let pointer, size > 0 else { throw .unreadableEncoderOutput(status: status) }
+            sets.append(Data(bytes: pointer, count: size))
+        }
+        return sets
     }
 }

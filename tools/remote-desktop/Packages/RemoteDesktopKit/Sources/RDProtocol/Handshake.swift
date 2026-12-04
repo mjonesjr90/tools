@@ -42,15 +42,28 @@ public struct ClientHandshake: Sendable {
     public private(set) var state: State = .idle
     private var hello: Hello?
     private var pendingRequest: StartVideo?
+    /// `startVideo` went out together with `hello`; the ack moves straight on to waiting for the configuration.
+    private var requestPipelined = false
+    /// `stopVideo` was sent: a `videoConfig` that was already on its way may still arrive in `ready`.
+    private var videoStopped = false
 
     public init() {}
 
-    /// Begins the handshake. If `request` is given, video is requested as soon as the agent accepts.
-    public mutating func start(hello: Hello, request: StartVideo? = nil) -> [Action] {
+    /// Begins the handshake. If `request` is given, video is requested too.
+    ///
+    /// - Parameter pipelined: Send `startVideo` right behind `hello` instead of waiting for the
+    ///   ack, which saves a round trip. The control stream is ordered, so every agent since M1
+    ///   handles the request after the hello, and ignores it if it refused the hello. `false`
+    ///   keeps the M3 order.
+    public mutating func start(hello: Hello, request: StartVideo? = nil, pipelined: Bool = true) -> [Action] {
         guard case .idle = state else { return [] }
         self.hello = hello
-        pendingRequest = request
         state = .awaitingAck
+        if let request, pipelined {
+            requestPipelined = true
+            return [.send(.hello(hello)), .send(.startVideo(request))]
+        }
+        pendingRequest = request
         return [.send(.hello(hello))]
     }
 
@@ -58,6 +71,7 @@ public struct ClientHandshake: Sendable {
     public mutating func requestVideo(_ request: StartVideo) -> [Action] {
         switch state {
         case .ready(let ack):
+            videoStopped = false
             state = .awaitingConfig(ack)
             return [.send(.startVideo(request))]
         case .awaitingConfig, .streaming:
@@ -70,11 +84,28 @@ public struct ClientHandshake: Sendable {
         }
     }
 
+    /// Stops video on an established session, keeping the connection (M4). The session goes back
+    /// to `ready`; `requestVideo` resumes. Does nothing unless video is running or starting, and
+    /// nothing against an agent that does not list the `"stopVideo"` feature.
+    public mutating func stopVideo() -> [Action] {
+        let ack: HelloAck
+        var streamID: UInt8 = 1
+        switch state {
+        case .awaitingConfig(let current): ack = current
+        case .streaming(let current, let config): (ack, streamID) = (current, config.streamID)
+        case .idle, .awaitingAck, .ready, .failed: return []
+        }
+        guard ack.capabilities.features.contains(Capabilities.stopVideoFeature) else { return [] }
+        videoStopped = true
+        state = .ready(ack)
+        return [.send(.stopVideo(StopVideo(streamID: streamID)))]
+    }
+
     public mutating func receive(_ message: ControlMessage) -> [Action] {
         if case .failed = state { return [] }
         switch message {
-        case .ping, .pong, .bye, .unknown, .inputStatus:
-            // `inputStatus` is not part of the handshake; the session handles it.
+        case .ping, .pong, .bye, .unknown, .inputStatus, .agentStats:
+            // `inputStatus` and `agentStats` are not part of the handshake; the session handles them.
             return []
 
         case .reject(let reject):
@@ -90,9 +121,12 @@ public struct ClientHandshake: Sendable {
             }
             var actions: [Action] = [.established(ack)]
             if let request = pendingRequest {
+                // Asked for (or changed) while waiting for the ack: the newest request wins.
                 pendingRequest = nil
                 state = .awaitingConfig(ack)
                 actions.append(.send(.startVideo(request)))
+            } else if requestPipelined {
+                state = .awaitingConfig(ack)
             } else {
                 state = .ready(ack)
             }
@@ -103,6 +137,9 @@ public struct ClientHandshake: Sendable {
             case .awaitingConfig(let ack), .streaming(let ack, _):
                 state = .streaming(ack, config)
                 return [.configured(config)]
+            case .ready where videoStopped:
+                // Sent before the agent saw our `stopVideo`.
+                return []
             default:
                 return fail(.protocolError, "unexpected videoConfig")
             }
@@ -119,7 +156,7 @@ public struct ClientHandshake: Sendable {
                 return fail(.protocolError, "unexpected videoFailed")
             }
 
-        case .hello, .startVideo, .requestKeyframe, .stats:
+        case .hello, .startVideo, .requestKeyframe, .stats, .stopVideo:
             return fail(.protocolError, "agent sent a client-only message")
         }
     }
@@ -188,6 +225,9 @@ public struct AgentHandshake: Sendable {
         case startVideo(StartVideo)
         case forceKeyframe(RequestKeyframe)
         case stats(ClientStats)
+        /// Stop the video source (M4). The machine is back in `ready`; a start that is still in
+        /// flight must be stopped when it completes.
+        case stopVideo(StopVideo)
         /// Send was already queued where applicable; close the connection.
         case fail(Reject)
     }
@@ -252,7 +292,16 @@ public struct AgentHandshake: Sendable {
             if case .awaitingHello = state { return reject(.protocolError, "stats before hello") }
             return [.stats(stats)]
 
-        case .helloAck, .reject, .videoConfig, .inputStatus, .videoFailed:
+        case .stopVideo(let request):
+            switch state {
+            case .streaming(let version, _), .startingVideo(let version):
+                state = .ready(version: version)
+                return [.stopVideo(request)]
+            case .ready: return []
+            case .awaitingHello, .failed: return reject(.protocolError, "stopVideo before hello")
+            }
+
+        case .helloAck, .reject, .videoConfig, .inputStatus, .videoFailed, .agentStats:
             return reject(.protocolError, "client sent an agent-only message")
         }
     }

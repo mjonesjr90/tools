@@ -31,6 +31,12 @@ public enum ControlMessage: Sendable, Equatable {
     /// Agent → client (M2). Sent instead of `videoConfig` when the video source cannot start.
     /// The session stays connected; the client may ask again.
     case videoFailed(VideoFailed)
+    /// Client → agent (M4). Stop the video source; the session, input stream and pings stay.
+    /// `startVideo` resumes. Sent only to an agent that lists the `"stopVideo"` feature.
+    case stopVideo(StopVideo)
+    /// Agent → client (M4). What the agent's side of the link is doing, about once a second while
+    /// streaming. Sent only to a client that lists the `"agentStats"` feature.
+    case agentStats(AgentStats)
     /// A type this build doesn't know. Never sent.
     case unknown(type: String)
 }
@@ -54,6 +60,22 @@ public struct Capabilities: Sendable, Equatable, Codable {
         self.maxFps = maxFps
         self.features = features
     }
+}
+
+extension Capabilities {
+    /// Agent: can hide the cursor in the video and send its shape. Client: draws the pointer itself.
+    public static let cursorFeature = "cursor"
+    /// Agent: understands `stopVideo`.
+    public static let stopVideoFeature = "stopVideo"
+    /// Client: wants `agentStats`.
+    public static let agentStatsFeature = "agentStats"
+}
+
+/// Picks the codec for a video stream (docs/M4-DESIGN.md §2.1): `requested` if the client lists it
+/// and the agent supports it; else the first of the client's list the agent supports; else `"h264"`.
+public func negotiateCodec(requested: String, client: [String], agent: [String]) -> String {
+    if client.contains(requested), agent.contains(requested) { return requested }
+    return client.first(where: agent.contains) ?? "h264"
 }
 
 public struct Hello: Sendable, Equatable, Codable {
@@ -134,13 +156,27 @@ public struct StartVideo: Sendable, Equatable, Codable {
     /// The frame rate the client wants (for example 60 or 30). The agent may send fewer;
     /// `VideoConfig.fps` says what it actually chose.
     public var fps: Int
+    /// M4. Where the pointer is drawn: `"video"` (the default, also for `nil`) or `"local"`, where
+    /// the agent leaves it out of the picture and the client draws it. Honoured only when both
+    /// sides list the `"cursor"` feature; `VideoConfig.cursor` says what the agent does.
+    public var cursor: String?
+    /// M4. The client's ceiling for the video bitrate, in bits per second. `nil`: the agent decides.
+    public var maxBitrate: Int?
 
-    public init(displayID: UInt32? = nil, codec: String = "h264", maxWidth: Int, maxHeight: Int, fps: Int = 60) {
+    public static let cursorInVideo = "video"
+    public static let cursorLocal = "local"
+
+    public init(
+        displayID: UInt32? = nil, codec: String = "h264", maxWidth: Int, maxHeight: Int, fps: Int = 60,
+        cursor: String? = nil, maxBitrate: Int? = nil
+    ) {
         self.displayID = displayID
         self.codec = codec
         self.maxWidth = maxWidth
         self.maxHeight = maxHeight
         self.fps = fps
+        self.cursor = cursor
+        self.maxBitrate = maxBitrate
     }
 }
 
@@ -153,14 +189,29 @@ public struct VideoConfig: Sendable, Equatable, Codable {
     public var width: Int
     public var height: Int
     public var fps: Int
-    /// Target bitrate in bits per second.
+    /// Target bitrate in bits per second. With rate control (M4) this is the starting target.
     public var bitrate: Int
     public var displayID: UInt32
+    /// M4. The streamed display's size in Mac points.
+    public var displayWidthPoints: Int?
+    public var displayHeightPoints: Int?
+    /// M4. The streamed display's full pixel size, the most a client can usefully ask for.
+    public var nativeWidth: Int?
+    public var nativeHeight: Int?
+    /// M4. Where the pointer is for this epoch: `"video"` or `"local"` (see `StartVideo.cursor`).
+    /// `nil` from an older agent means it is in the video.
+    public var cursor: String?
 
     public init(
         streamID: UInt8 = 1, epoch: UInt8 = 0, codec: String = "h264", width: Int, height: Int, fps: Int,
-        bitrate: Int, displayID: UInt32
+        bitrate: Int, displayID: UInt32, displayWidthPoints: Int? = nil, displayHeightPoints: Int? = nil,
+        nativeWidth: Int? = nil, nativeHeight: Int? = nil, cursor: String? = nil
     ) {
+        self.displayWidthPoints = displayWidthPoints
+        self.displayHeightPoints = displayHeightPoints
+        self.nativeWidth = nativeWidth
+        self.nativeHeight = nativeHeight
+        self.cursor = cursor
         self.streamID = streamID
         self.epoch = epoch
         self.codec = codec
@@ -245,12 +296,18 @@ public struct ClientStats: Sendable, Equatable, Codable {
     /// Capture-to-enqueue latency, smoothed, in milliseconds.
     public var latencyMs: Double
     public var rttMs: Double
+    /// M4. The kind of network the client is on: `"wifi"`, `"cellular"`, `"wired"` or `"other"`.
+    public var network: String?
+    /// M4. The client is in Low Data Mode.
+    public var constrained: Bool?
 
     public init(
         framesReceived: UInt64 = 0, framesDisplayed: UInt64 = 0, framesDropped: UInt64 = 0,
         keyframeRequests: UInt64 = 0, bytesReceived: UInt64 = 0, lastFrameID: UInt32 = 0,
-        latencyMs: Double = 0, rttMs: Double = 0
+        latencyMs: Double = 0, rttMs: Double = 0, network: String? = nil, constrained: Bool? = nil
     ) {
+        self.network = network
+        self.constrained = constrained
         self.framesReceived = framesReceived
         self.framesDisplayed = framesDisplayed
         self.framesDropped = framesDropped
@@ -290,10 +347,94 @@ public struct Pong: Sendable, Equatable, Codable {
 public struct Bye: Sendable, Equatable, Codable {
     /// The reason an agent gives when it ends a session because the device was revoked.
     public static let revoked = "revoked"
+    /// The reason an agent gives when the same device connected again and took the session over (M4).
+    public static let replaced = "replaced"
 
     public var reason: String
 
     public init(reason: String = "") {
         self.reason = reason
+    }
+}
+
+public struct StopVideo: Sendable, Equatable, Codable {
+    public var streamID: UInt8
+
+    public init(streamID: UInt8 = 1) {
+        self.streamID = streamID
+    }
+}
+
+/// The agent's view of the video link, about once a second (docs/M4-DESIGN.md §2.2).
+public struct AgentStats: Sendable, Equatable, Codable {
+    /// How the viewer reaches the agent. Stored as a string so a value added later still decodes.
+    public struct Path: RawRepresentable, Sendable, Hashable, Codable {
+        public var rawValue: String
+        public init(rawValue: String) { self.rawValue = rawValue }
+
+        /// Peer to peer over Tailscale.
+        public static let direct = Path(rawValue: "direct")
+        /// Through a DERP relay.
+        public static let relay = Path(rawValue: "relay")
+        /// The same machine or the local network, outside Tailscale.
+        public static let local = Path(rawValue: "local")
+        public static let unknown = Path(rawValue: "unknown")
+
+        public init(from decoder: any Decoder) throws {
+            rawValue = try decoder.singleValueContainer().decode(String.self)
+        }
+
+        public func encode(to encoder: any Encoder) throws {
+            var container = encoder.singleValueContainer()
+            try container.encode(rawValue)
+        }
+    }
+
+    /// What the rate controller asked the encoder for, in bits per second.
+    public var targetBitrate: Int
+    /// Bytes actually sent over the last second, times 8.
+    public var sentBitrate: Int
+    /// Frames sent over the last second.
+    public var encodedFps: Double
+    public var targetFps: Int
+    /// Captures refused by the `FrameGate` because the network was behind. Session total.
+    public var framesSkipped: UInt64
+    /// Frames that entered the gate but that the encoder dropped or failed. Session total.
+    public var framesDroppedByEncoder: UInt64
+    /// From the encoder's output to the send returning, worst of the last second, in milliseconds.
+    public var sendDelayMs: Double
+    /// The resolution step in use: 1, 0.75 or 0.5.
+    public var scale: Double
+    public var path: Path
+    /// The DERP region code when relayed (`"nyc"`).
+    public var relayRegion: String?
+    /// The rate controller's state (`RateController.State` raw value), for the overlay.
+    public var state: String
+    /// QUIC's own smoothed round-trip time, when the stack reports it.
+    public var transportRttMs: Double?
+    public var retransmitPercent: Double?
+    /// Why the rate last changed (`"gate 31% refused"`, `"probe"`), for the detailed overlay and the log.
+    public var reason: String?
+
+    public init(
+        targetBitrate: Int, sentBitrate: Int = 0, encodedFps: Double = 0, targetFps: Int, framesSkipped: UInt64 = 0,
+        framesDroppedByEncoder: UInt64 = 0, sendDelayMs: Double = 0, scale: Double = 1, path: Path = .unknown,
+        relayRegion: String? = nil, state: String = "", transportRttMs: Double? = nil, retransmitPercent: Double? = nil,
+        reason: String? = nil
+    ) {
+        self.reason = reason
+        self.targetBitrate = targetBitrate
+        self.sentBitrate = sentBitrate
+        self.encodedFps = encodedFps
+        self.targetFps = targetFps
+        self.framesSkipped = framesSkipped
+        self.framesDroppedByEncoder = framesDroppedByEncoder
+        self.sendDelayMs = sendDelayMs
+        self.scale = scale
+        self.path = path
+        self.relayRegion = relayRegion
+        self.state = state
+        self.transportRttMs = transportRttMs
+        self.retransmitPercent = retransmitPercent
     }
 }

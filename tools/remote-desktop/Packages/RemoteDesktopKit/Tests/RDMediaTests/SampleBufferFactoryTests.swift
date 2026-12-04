@@ -86,6 +86,24 @@ enum H264Fixture {
         }
     }
 
+    @Test func theCodecComesFromTheFrame() throws {
+        var factory = SampleBufferFactory()
+        #expect(factory.codec == nil)
+        _ = try factory.makeSampleBuffer(from: H264Fixture.frame(0, keyframe: true))
+        #expect(factory.codec == .h264)
+        // A delta frame that says HEVC cannot use the H.264 format.
+        var foreign = H264Fixture.frame(1, keyframe: false)
+        foreign.codec = .hevc
+        #expect(throws: SampleBufferError.missingFormatDescription) { _ = try factory.makeSampleBuffer(from: foreign) }
+        // H.264 parameter sets labelled HEVC are refused (two sets, and not HEVC ones), and the
+        // factory keeps its format.
+        var mislabelled = H264Fixture.frame(2, keyframe: true)
+        mislabelled.codec = .hevc
+        #expect(throws: SampleBufferError.self) { _ = try factory.makeSampleBuffer(from: mislabelled) }
+        #expect(factory.codec == .h264)
+        _ = try factory.makeSampleBuffer(from: H264Fixture.frame(3, keyframe: false))
+    }
+
     @Test func badInputIsRefusedWithoutCrashing() {
         var factory = SampleBufferFactory()
         var empty = H264Fixture.frame(0, keyframe: true)

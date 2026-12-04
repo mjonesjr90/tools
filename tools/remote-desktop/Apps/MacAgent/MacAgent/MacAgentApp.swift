@@ -16,7 +16,9 @@ struct MacAgentApp: App {
         self.controller = controller
         // Owner decision M3 Q4: the remembered Listening switch, else on once a device is paired.
         // `-rd.listenAtLaunch YES` forces it on for testing.
-        if UserDefaults.standard.bool(forKey: "rd.listenAtLaunch") {
+        // `-rd.noListen YES` keeps a second copy (a test build next to the installed agent) off the port.
+        if UserDefaults.standard.bool(forKey: "rd.noListen") {
+        } else if UserDefaults.standard.bool(forKey: "rd.listenAtLaunch") {
             Task { await controller.setListening(true) }
         } else {
             Task { await controller.restoreListening() }
@@ -27,6 +29,22 @@ struct MacAgentApp: App {
         }
         if LoopbackSelfTest.isRequested {
             Task { await LoopbackSelfTest.run() }
+        }
+        // `-rd.cursorSelfTest YES`: logs what the cursor shape source sees for 4 s (M4 step 12).
+        if UserDefaults.standard.bool(forKey: "rd.cursorSelfTest") {
+            Task {
+                let source = SystemCursorShapeSource()
+                let log = SelfTestLog()
+                var seen: Set<Data> = []
+                for _ in 0..<40 {
+                    if let image = source.currentCursor(), seen.insert(image.png).inserted {
+                        log.write("cursor \(image.width)x\(image.height) hot=\(image.hotX),\(image.hotY) "
+                                  + "@\(image.pixelsPerPoint)x png=\(image.png.count) B")
+                    }
+                    try? await Task.sleep(for: .milliseconds(100))
+                }
+                log.write("RESULT cursor shapes=\(seen.count)")
+            }
         }
         if let mode = InputSelfTest.requestedMode {
             Task {

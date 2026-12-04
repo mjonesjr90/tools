@@ -12,13 +12,16 @@ struct RemoteTrackpadView: View {
     var configuration: TrackpadConfiguration = .init()
     var isEnabled: Bool = true
     var onInput: (InputEvent) -> Void
+    /// `.pinch` and `.pinchEnded` (only with `TrackpadConfiguration.pinchEnabled`): zoom the picture.
+    var onPinch: (TrackpadOutput) -> Void = { _ in }
     private var style: Style = .transparent
 
     init(configuration: TrackpadConfiguration = .init(), isEnabled: Bool = true,
-         onInput: @escaping (InputEvent) -> Void) {
+         onInput: @escaping (InputEvent) -> Void, onPinch: @escaping (TrackpadOutput) -> Void = { _ in }) {
         self.configuration = configuration
         self.isEnabled = isEnabled
         self.onInput = onInput
+        self.onPinch = onPinch
     }
 
     func trackpadStyle(_ style: Style) -> Self {
@@ -28,7 +31,7 @@ struct RemoteTrackpadView: View {
     }
 
     var body: some View {
-        TrackpadSurface(configuration: configuration, isEnabled: isEnabled, onInput: onInput)
+        TrackpadSurface(configuration: configuration, isEnabled: isEnabled, onInput: onInput, onPinch: onPinch)
             .background {
                 if style == .surface {
                     RoundedRectangle(cornerRadius: 16, style: .continuous)
@@ -44,6 +47,7 @@ private struct TrackpadSurface: UIViewRepresentable {
     let configuration: TrackpadConfiguration
     let isEnabled: Bool
     let onInput: (InputEvent) -> Void
+    let onPinch: (TrackpadOutput) -> Void
 
     func makeCoordinator() -> Coordinator { Coordinator(configuration: configuration) }
 
@@ -57,6 +61,7 @@ private struct TrackpadSurface: UIViewRepresentable {
     func updateUIView(_ view: TouchSurfaceView, context: Context) {
         let coordinator = context.coordinator
         coordinator.onInput = onInput
+        coordinator.onPinch = onPinch
         coordinator.setEnabled(isEnabled)
         coordinator.setConfiguration(configuration)
     }
@@ -69,6 +74,7 @@ private struct TrackpadSurface: UIViewRepresentable {
     final class Coordinator: TouchSurfaceHandler {
         weak var view: TouchSurfaceView?
         var onInput: (InputEvent) -> Void = { _ in }
+        var onPinch: (TrackpadOutput) -> Void = { _ in }
         private var configuration: TrackpadConfiguration
         private var interpreter: TrackpadInterpreter
         private var isEnabled = true
@@ -133,6 +139,8 @@ private struct TrackpadSurface: UIViewRepresentable {
                         feedback = UIImpactFeedbackGenerator(style: .medium, view: view)
                     }
                     feedback?.impactOccurred()
+                case .pinch, .pinchEnded:
+                    onPinch(output)
                 }
             }
         }

@@ -2,7 +2,7 @@ import AVFoundation
 import CoreMedia
 
 /// Puts received video frames on screen through an `AVSampleBufferDisplayLayer`, which decodes
-/// H.264 itself.
+/// H.264 and HEVC itself. The codec comes with each frame, so the sink follows whatever the agent sends.
 ///
 /// The sink does not own a view. The app creates the layer (typically the backing layer of a
 /// view), keeps it in its view hierarchy, and gives it to the sink:
@@ -38,9 +38,12 @@ public final class VideoDisplaySink {
 
     private var factory: SampleBufferFactory
 
-    public init(layer: AVSampleBufferDisplayLayer, codec: VideoCodec = .h264) {
+    /// The codec of the stream, known once the first keyframe has been enqueued.
+    public var codec: VideoCodec? { factory.codec }
+
+    public init(layer: AVSampleBufferDisplayLayer) {
         self.layer = layer
-        factory = SampleBufferFactory(codec: codec)
+        factory = SampleBufferFactory()
     }
 
     /// Hands one frame to the layer. Frames must come in decode order, as `ClientSession.frames`

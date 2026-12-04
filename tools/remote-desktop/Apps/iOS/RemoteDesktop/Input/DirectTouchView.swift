@@ -12,9 +12,12 @@ struct DirectTouchView: View {
     var configuration: TrackpadConfiguration = .init()
     var isEnabled: Bool = true
     var onInput: (InputEvent) -> Void
+    /// `.pinch` and `.pinchEnded` (only with `TrackpadConfiguration.pinchEnabled`): zoom the picture.
+    var onPinch: (TrackpadOutput) -> Void = { _ in }
 
     var body: some View {
-        DirectTouchSurface(viewport: viewport, epoch: epoch, configuration: configuration, isEnabled: isEnabled, onInput: onInput)
+        DirectTouchSurface(viewport: viewport, epoch: epoch, configuration: configuration, isEnabled: isEnabled,
+                           onInput: onInput, onPinch: onPinch)
             .accessibilityLabel("Mac screen")
             .accessibilityHint("Tap to click, drag to scroll, touch and hold to drag")
     }
@@ -26,6 +29,7 @@ private struct DirectTouchSurface: UIViewRepresentable {
     let configuration: TrackpadConfiguration
     let isEnabled: Bool
     let onInput: (InputEvent) -> Void
+    let onPinch: (TrackpadOutput) -> Void
 
     func makeCoordinator() -> Coordinator { Coordinator(viewport: viewport, configuration: configuration) }
 
@@ -39,6 +43,7 @@ private struct DirectTouchSurface: UIViewRepresentable {
     func updateUIView(_ view: TouchSurfaceView, context: Context) {
         let coordinator = context.coordinator
         coordinator.onInput = onInput
+        coordinator.onPinch = onPinch
         coordinator.setEnabled(isEnabled)
         coordinator.setConfiguration(configuration)
         coordinator.setViewport(viewport, epoch: epoch)
@@ -52,6 +57,7 @@ private struct DirectTouchSurface: UIViewRepresentable {
     final class Coordinator: TouchSurfaceHandler {
         weak var view: TouchSurfaceView?
         var onInput: (InputEvent) -> Void = { _ in }
+        var onPinch: (TrackpadOutput) -> Void = { _ in }
         private var configuration: TrackpadConfiguration
         private var interpreter: DirectTouchInterpreter
         private var isEnabled = true
@@ -120,6 +126,8 @@ private struct DirectTouchSurface: UIViewRepresentable {
                         feedback = UIImpactFeedbackGenerator(style: .medium, view: view)
                     }
                     feedback?.impactOccurred()
+                case .pinch, .pinchEnded:
+                    onPinch(output)
                 }
             }
         }

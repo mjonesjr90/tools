@@ -117,6 +117,25 @@ public protocol TransportConnection: Sendable {
 
     /// Closes the connection and everything on it. Safe to call more than once.
     func close(_ code: CloseCode) async
+
+    /// What the transport has measured, or `nil` if it measures nothing or the connection is
+    /// gone. May be asked about once a second. The default returns `nil`.
+    func report() async -> TransportReport?
+}
+
+/// What the transport itself has measured about a connection, where it can (M4). Every field is
+/// optional: a transport reports what it knows.
+public struct TransportReport: Sendable, Equatable {
+    /// The transport's smoothed round-trip time, in milliseconds.
+    public var smoothedRttMs: Double?
+    /// Retransmitted bytes as a share of the bytes sent since the previous report (the first
+    /// report covers the connection so far). `nil` when nothing was sent in between.
+    public var retransmitFraction: Double?
+
+    public init(smoothedRttMs: Double? = nil, retransmitFraction: Double? = nil) {
+        self.smoothedRttMs = smoothedRttMs
+        self.retransmitFraction = retransmitFraction
+    }
 }
 
 public protocol TransportStream: Sendable {
@@ -164,6 +183,8 @@ extension TransportStream {
 }
 
 extension TransportConnection {
+    public func report() async -> TransportReport? { nil }
+
     /// Opens a stream and writes its `StreamKind` byte.
     public func openStream(_ kind: StreamKind, direction: StreamDirection) async throws -> any TransportStream {
         let stream = try await openStream(direction)

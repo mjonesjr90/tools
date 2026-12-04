@@ -3,6 +3,7 @@ import CoreGraphics
 import AppKit
 import Foundation
 import OSLog
+import RDMedia
 import RDProtocol
 import RDSecurity
 import RDSession
@@ -33,6 +34,18 @@ actor AgentController {
     private let inputSink = CGEventSink()
     /// Keeps the display on while a viewer is connected.
     private let displayWake = DisplayWake()
+    /// One capture for all sessions, so a reconnect within 20 s finds it warm (M4 step 10).
+    private let screenSource = ScreenVideoSource()
+    private var wakeRelease: Task<Void, Never>?
+    private let cursorShapes = SystemCursorShapeSource()
+    /// Step 8: the last good bitrate per device and path, and each device's last path, in memory only.
+    private var goodBitrates: [String: Int] = [:]
+    private var lastPaths: [CertificateFingerprint: AgentStats.Path] = [:]
+    /// The two halves of the menu's stats line: the agent's view of the link, and the viewer's latency.
+    private var linkStats: String?
+    private var viewerStats: String?
+    private var streamCodec = "h264"
+    private let rateLog = RateLog.isRequested ? RateLog() : nil
 
     private struct Core {
         let identity: DeviceIdentity
@@ -182,6 +195,7 @@ actor AgentController {
         await supervisor?.stop()
         await core?.authority.cancelPairing()
         await session?.stop(reason: reason)
+        await endCapture()
         await update {
             $0.listening = .off
             $0.pairing = nil
@@ -254,19 +268,30 @@ actor AgentController {
             await connection.close(.unauthorized)
             return
         }
+        // Takeover (M4 step 9): the same device reconnecting (its old connection died uncleanly) replaces
+        // its old session instead of being refused as busy until the old one times out.
+        if let current = session, let currentDevice = sessionDevice, currentDevice.fingerprint == device.fingerprint {
+            let seconds = Int(Date.now.timeIntervalSince(sessionStarted ?? .now))
+            session = nil   // the old `serve` then skips its cleanup; this one takes over
+            sessionDevice = nil
+            sessionStarted = nil
+            await connectionLog.record(.sessionEnded(device: currentDevice.name, reason: "replaced", seconds: seconds))
+            await current.stop(reason: Bye.replaced)
+        }
         let busy = session != nil
         let session = AgentSession(
             connection: connection,
-            configuration: .init(
-                agentName: Self.macName,
-                capabilities: Capabilities(maxVideoWidth: 3840, maxVideoHeight: 2160)),
-            source: busy ? nil : ScreenVideoSource(),
+            configuration: Self.sessionConfiguration(startBitrate: goodBitrates[Self.rateKey(device, lastPaths[device.fingerprint])]),
+            source: busy ? nil : screenSource,
             inputSink: busy ? nil : inputSink,
+            cursorShapes: busy ? nil : cursorShapes,
             isBusy: { busy })
         if !busy {
             self.session = session
             sessionDevice = device
             sessionStarted = .now
+            wakeRelease?.cancel()
+            wakeRelease = nil
             displayWake.hold()
             // Revoked between admission and here: `revoke` saw no session for it, so stop it now.
             if case .paired = await authority.classify(device.fingerprint) {} else {
@@ -282,8 +307,23 @@ actor AgentController {
                 await self.handle(event, device: device, busy: busy)
             }
         }
+        let rates = Task {
+            guard !busy else { return }
+            for await stats in session.agentStats {
+                await self.show(stats)
+            }
+        }
+        let paths = Task {
+            guard !busy, let address = connection.remoteAddress else { return }
+            await self.followPath(of: address, device: device, session: session)
+        }
         let reason = await session.run()
         await events.value
+        rates.cancel()
+        paths.cancel()
+        if !busy, let rate = await session.videoRate {
+            goodBitrates[Self.rateKey(device, lastPaths[device.fingerprint])] = rate.bitrate
+        }
         if !busy, self.session === session {
             let seconds = Int(Date.now.timeIntervalSince(sessionStarted ?? .now))
             await connectionLog.record(.sessionEnded(device: device.name, reason: String(describing: reason),
@@ -291,7 +331,14 @@ actor AgentController {
             self.session = nil
             sessionDevice = nil
             sessionStarted = nil
-            displayWake.release()
+            // Held through the warm window, so a quick reconnect finds the display on.
+            wakeRelease = Task {
+                try? await Task.sleep(for: .seconds(20))
+                guard !Task.isCancelled else { return }
+                self.releaseWakeIfIdle()
+            }
+            linkStats = nil
+            viewerStats = nil
             await update {
                 $0.viewer = nil
                 $0.connectedSince = nil
@@ -313,20 +360,85 @@ actor AgentController {
                 $0.lastEvent = "Viewer connected, protocol v\(version)"
             }
         case .videoStarted(let config) where !busy:
-            await update { $0.lastEvent = "Streaming \(config.width)×\(config.height) at \(config.fps) fps" }
+            streamCodec = config.codec
+            await update {
+                $0.lastEvent = "Streaming \(config.width)×\(config.height) \(Self.codecName(config.codec)) at \(config.fps) fps"
+            }
         case .videoFailed(let message) where !busy:
             await update { $0.lastEvent = "Video failed: \(message)" }
         case .ended(let reason) where !busy:
             await update { $0.lastEvent = "Session ended: \(reason)" }
         case .stats(let stats) where !busy:
-            await update {
-                $0.stats = String(format: "%.0f ms latency · %.0f ms RTT · %llu frames", stats.latencyMs, stats.rttMs, stats.framesDisplayed)
-            }
+            viewerStats = String(format: "%.0f ms latency · %.0f ms RTT", stats.latencyMs, stats.rttMs)
+            await publishStats()
         case .ended:
             await update { $0.lastEvent = busy ? "Refused a second viewer" : "Session ended" }
         default:
             break
         }
+    }
+
+    private func releaseWakeIfIdle() {
+        if session == nil { displayWake.release() }
+    }
+
+    /// Revoke, Disconnect All, Listening off: no warm window.
+    private func endCapture() async {
+        await screenSource.shutdown()
+        wakeRelease?.cancel()
+        wakeRelease = nil
+        if session == nil { displayWake.release() }
+    }
+
+    // MARK: - Rate control (M4-DESIGN §4)
+
+    /// Adaptive rate control and the codecs this Mac can encode. `-rd.rateControl fixed` turns rate
+    /// control off (the M3 behaviour), for comparing on a device.
+    static func sessionConfiguration(startBitrate: Int? = nil) -> AgentSession.Configuration {
+        var configuration = AgentSession.Configuration(
+            agentName: macName,
+            capabilities: Capabilities(videoCodecs: encodableCodecs, maxVideoWidth: 3840, maxVideoHeight: 2160))
+        configuration.rateControl = UserDefaults.standard.string(forKey: "rd.rateControl") == "fixed"
+            ? .fixed : .adaptive(startBitrate: startBitrate)
+        return configuration
+    }
+
+    /// Most preferred first (owner decision M4 Q4: HEVC when both sides can).
+    static let encodableCodecs: [String] =
+        (VideoEncoder.isSupported(.hevc) ? [VideoCodec.hevc.rawValue] : []) + [VideoCodec.h264.rawValue]
+
+    /// Step 8: tells the session whether the viewer comes direct or through a DERP relay (a relay lowers the
+    /// ceiling), every 5 s. The first answer can say relay while Tailscale is still finding the direct path.
+    private func followPath(of address: String, device: PairedDevice, session: AgentSession) async {
+        while !Task.isCancelled {
+            if let path = await tailscale.path(of: address) {
+                let kind: AgentStats.Path = path.isDirect ? .direct : .relay
+                lastPaths[device.fingerprint] = kind
+                await session.setPath(kind, relayRegion: path.relayRegion)
+            }
+            try? await Task.sleep(for: .seconds(5))
+        }
+    }
+
+    private static func rateKey(_ device: PairedDevice, _ path: AgentStats.Path?) -> String {
+        "\(device.fingerprint)|\(path?.rawValue ?? "unknown")"
+    }
+
+    private static func codecName(_ codec: String) -> String { codec == "hevc" ? "HEVC" : "H.264" }
+
+    private func show(_ stats: AgentStats) async {
+        rateLog?.write(stats)
+        var parts = [String(format: "%.1f Mbit/s", Double(stats.sentBitrate) / 1_000_000),
+                     "\(Self.codecName(streamCodec)) \(Int(stats.encodedFps.rounded())) fps"]
+        if stats.path == .relay { parts.append("relay \(stats.relayRegion ?? "")".trimmingCharacters(in: .whitespaces)) }
+        if stats.scale < 1 { parts.append("\(Int(stats.scale * 100))% size") }
+        linkStats = parts.joined(separator: " · ")
+        await publishStats()
+    }
+
+    private func publishStats() async {
+        let line = [linkStats, viewerStats].compactMap(\.self).joined(separator: "\n")
+        await update { $0.stats = line.isEmpty ? nil : line }
     }
 
     // MARK: - Pairing, revoke, Disconnect All
@@ -397,6 +509,7 @@ actor AgentController {
             await connectionLog.record(.revoked(device: name))
             if sessionDevice?.fingerprint == fingerprint {
                 await session?.stop(reason: Bye.revoked, code: .unauthorized)
+                await endCapture()
             }
         } catch {
             await update { $0.lastEvent = "Couldn't revoke \(name): \(Self.describe(error))" }

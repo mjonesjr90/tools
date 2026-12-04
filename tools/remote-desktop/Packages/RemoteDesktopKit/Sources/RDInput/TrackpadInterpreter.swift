@@ -33,6 +33,13 @@ public enum HapticKind: Sendable, Equatable {
 public enum TrackpadOutput: Sendable, Equatable {
     case input(InputEvent)
     case haptic(HapticKind)
+    /// M4. Two fingers are pinching (only with `TrackpadConfiguration.pinchEnabled`). Incremental:
+    /// `scale` is the fingers' distance over what it was at the previous output, `anchor` their
+    /// centroid now, `translation` how far the centroid moved since the previous output, all in
+    /// the touch surface's points. Feed it to `ViewportController.pinch`. Never sent to the Mac.
+    case pinch(scale: CGFloat, anchor: CGPoint, translation: CGSize)
+    /// The pinch is over (a finger lifted, a third landed, or the touches were cancelled).
+    case pinchEnded
 }
 
 /// Every tunable of the touch interpreters. Distances are in finger points, times in seconds.
@@ -68,6 +75,13 @@ public struct TrackpadConfiguration: Sendable, Equatable {
     public var longPressDelay: TimeInterval
     /// Direct touch: how far apart (in view points) two taps may be and count as a double click.
     public var directDoubleTapDistance: CGFloat
+    /// M4. Two fingers can pinch (`TrackpadOutput.pinch`). Off, every two-finger pan is a scroll
+    /// from the first few points on, as before M4. On, a two-finger gesture is undecided until a
+    /// finger has moved `pinchDecisionTravel`; it is a pinch if the distance between the fingers
+    /// changed by more than their centroid moved and by more than `pinchMinChange` of itself.
+    public var pinchEnabled = false
+    public var pinchDecisionTravel: CGFloat = 10
+    public var pinchMinChange: CGFloat = 0.08
 
     public init(
         moveSlop: CGFloat = 3, tapSlop: CGFloat = 6, tapMaxDuration: TimeInterval = 0.25,
@@ -114,6 +128,76 @@ struct TrackedTouch: Sendable {
     mutating func move(to point: CGPoint) {
         location = point
         maxDistance = max(maxDistance, hypot(point.x - start.x, point.y - start.y))
+    }
+}
+
+/// The pinch half of both interpreters: decides between scroll and pinch, then reports the pinch.
+struct PinchTracker: Sendable {
+    enum Decision { case pinch, scroll }
+
+    private var start: [Int: CGPoint] = [:]
+    private var startCentroid: CGPoint = .zero
+    private var startDistance: CGFloat = 0
+    private var lastCentroid: CGPoint = .zero
+    private var lastDistance: CGFloat = 0
+    private(set) var isPinching = false
+
+    private static func measure(_ touches: [Int: TrackedTouch]) -> (centroid: CGPoint, distance: CGFloat)? {
+        let points = touches.values.map(\.location)
+        guard points.count == 2 else { return nil }
+        return (
+            CGPoint(x: (points[0].x + points[1].x) / 2, y: (points[0].y + points[1].y) / 2),
+            hypot(points[0].x - points[1].x, points[0].y - points[1].y)
+        )
+    }
+
+    /// Two fingers are down: remembers where, to judge what they do next.
+    mutating func begin(_ touches: [Int: TrackedTouch]) {
+        isPinching = false
+        start = touches.mapValues(\.location)
+        guard let now = Self.measure(touches) else { return }
+        (startCentroid, startDistance) = now
+        (lastCentroid, lastDistance) = now
+    }
+
+    /// `nil` until a finger has moved far enough to tell: a scroll if the centroid moved at least
+    /// as much as the distance between the fingers changed, a pinch once that distance changed
+    /// by more than `pinchMinChange` of itself.
+    func decision(_ touches: [Int: TrackedTouch], configuration: TrackpadConfiguration) -> Decision? {
+        guard let now = Self.measure(touches) else { return nil }
+        let travel = touches.map { id, touch in
+            start[id].map { hypot(touch.location.x - $0.x, touch.location.y - $0.y) } ?? 0
+        }.max() ?? 0
+        guard travel >= configuration.pinchDecisionTravel else { return nil }
+        let change = abs(now.distance - startDistance)
+        let moved = hypot(now.centroid.x - startCentroid.x, now.centroid.y - startCentroid.y)
+        if moved >= change || startDistance <= 1 { return .scroll }
+        // Opening or closing more than panning, but not by much yet (fingers far apart): wait.
+        return change > configuration.pinchMinChange * startDistance ? .pinch : nil
+    }
+
+    /// The gesture is a pinch from here on. Reports everything since the fingers landed.
+    mutating func startPinching(_ touches: [Int: TrackedTouch], into out: inout [TrackpadOutput]) {
+        isPinching = true
+        (lastCentroid, lastDistance) = (startCentroid, startDistance)
+        update(touches, into: &out)
+    }
+
+    mutating func update(_ touches: [Int: TrackedTouch], into out: inout [TrackpadOutput]) {
+        guard isPinching, let now = Self.measure(touches) else { return }
+        // Fingers that touch each other have no distance to take a ratio of.
+        let scale = lastDistance > 1 && now.distance > 1 ? now.distance / lastDistance : 1
+        let translation = CGSize(width: now.centroid.x - lastCentroid.x, height: now.centroid.y - lastCentroid.y)
+        if now.distance > 1 { lastDistance = now.distance }
+        lastCentroid = now.centroid
+        guard scale != 1 || translation != .zero else { return }
+        out.append(.pinch(scale: scale, anchor: now.centroid, translation: translation))
+    }
+
+    mutating func end(into out: inout [TrackpadOutput]) {
+        guard isPinching else { return }
+        isPinching = false
+        out.append(.pinchEnded)
     }
 }
 
@@ -208,6 +292,7 @@ public struct TrackpadInterpreter: Sendable {
     private var centroidStart: CGPoint = .zero
     private var centroid: CGPoint = .zero
     private var scroll = ScrollTracker()
+    private var pinch = PinchTracker()
     private var clicks = ClickCounter()
     /// Pointer travel in Mac points, so click counting can tell "same place" from "moved away".
     private var travel: CGPoint = .zero
@@ -224,6 +309,9 @@ public struct TrackpadInterpreter: Sendable {
 
     /// True while a drag holds the left button down.
     public var isDragging: Bool { drag != nil }
+
+    /// True while two fingers are pinching.
+    public var isPinching: Bool { pinch.isPinching }
 
     // MARK: Touch phases
 
@@ -297,9 +385,20 @@ public struct TrackpadInterpreter: Sendable {
         case .twoFingers:
             guard touches.count == 2 else { break }
             let now = currentCentroid()
-            if !scroll.isPanning {
+            if pinch.isPinching {
+                pinch.update(touches, into: &out)
+            } else if !scroll.isPanning {
                 if touches.values.contains(where: { $0.maxDistance > configuration.tapSlop }) { twoFingerTapPossible = false }
-                guard hypot(now.x - centroidStart.x, now.y - centroidStart.y) > configuration.moveSlop else { break }
+                if configuration.pinchEnabled {
+                    guard let decision = pinch.decision(touches, configuration: configuration) else { break }
+                    twoFingerTapPossible = false
+                    if decision == .pinch {
+                        pinch.startPinching(touches, into: &out)
+                        break
+                    }
+                } else {
+                    guard hypot(now.x - centroidStart.x, now.y - centroidStart.y) > configuration.moveSlop else { break }
+                }
                 twoFingerTapPossible = false
                 centroid = now
                 scroll.begin(time: time, into: &out)
@@ -344,7 +443,10 @@ public struct TrackpadInterpreter: Sendable {
                 lastTapTime = time
             }
         case .twoFingers:
-            if scroll.isPanning {
+            if pinch.isPinching {
+                pinch.end(into: &out)
+                mode = touches.isEmpty ? .idle : .ignored
+            } else if scroll.isPanning {
                 scroll.end(time: time, coast: configuration.momentumEnabled, into: &out)
                 mode = touches.isEmpty ? .idle : .ignored
             } else if touches.isEmpty {
@@ -373,6 +475,7 @@ public struct TrackpadInterpreter: Sendable {
         var out: [TrackpadOutput] = []
         scroll.end(time: time, coast: false, cancelled: true, into: &out)
         scroll.stopCoasting(into: &out)
+        pinch.end(into: &out)
         if drag != nil { endDrag(into: &out) }
         touches.removeAll()
         mode = .idle
@@ -425,10 +528,12 @@ public struct TrackpadInterpreter: Sendable {
         twoFingerTapPossible = tapPossible
         centroidStart = currentCentroid()
         centroid = centroidStart
+        pinch.begin(touches)
     }
 
     private mutating func enterIgnored(time: TimeInterval, into out: inout [TrackpadOutput]) {
         scroll.end(time: time, coast: false, into: &out)
+        pinch.end(into: &out)
         if drag != nil { endDrag(into: &out) }
         holdDeadline = nil
         mode = .ignored

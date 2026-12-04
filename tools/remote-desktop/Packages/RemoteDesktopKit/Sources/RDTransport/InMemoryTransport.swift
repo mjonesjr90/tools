@@ -21,13 +21,21 @@ public final class InMemoryTransport: Transport {
         public var clientAddress: String?
         /// What the client side reports as `remoteAddress`.
         public var agentAddress: String?
+        /// A slow link in both directions (M4): a send returns only as fast as this many bytes a
+        /// second drain. `nil` does not limit. For a rate that changes during a test, wrap the
+        /// transport in a `ThrottledTransport` instead.
+        public var bytesPerSecond: Int?
+        /// How long after it was sent a byte reaches the peer.
+        public var latency: Duration = .zero
 
         public init(
             maxDatagramPayload: Int = defaultMaxDatagramPayload, dropDatagram: (@Sendable (Data) -> Bool)? = nil,
             streamDelay: (@Sendable (UInt64) -> Duration?)? = nil,
             clientFingerprint: CertificateFingerprint? = nil, agentFingerprint: CertificateFingerprint? = nil,
-            clientAddress: String? = nil, agentAddress: String? = nil
+            clientAddress: String? = nil, agentAddress: String? = nil, bytesPerSecond: Int? = nil, latency: Duration = .zero
         ) {
+            self.bytesPerSecond = bytesPerSecond
+            self.latency = latency
             self.maxDatagramPayload = maxDatagramPayload
             self.dropDatagram = dropDatagram
             self.streamDelay = streamDelay
@@ -74,8 +82,13 @@ public final class InMemoryTransport: Transport {
             throw TransportError.connectFailed("nothing is listening on port \(endpoint.port)")
         }
         let (client, server) = InMemoryConnection.makePair(options: options)
-        listener.accept(server)
-        return client
+        guard options.bytesPerSecond != nil || options.latency > .zero else {
+            listener.accept(server)
+            return client
+        }
+        let link = ThrottledTransport.Link(bytesPerSecond: options.bytesPerSecond, latency: options.latency)
+        listener.accept(ThrottledTransport.throttle(server, link: link))
+        return ThrottledTransport.throttle(client, link: link)
     }
 
     public func listen(on binding: ListenerBinding) async throws -> any TransportListener {

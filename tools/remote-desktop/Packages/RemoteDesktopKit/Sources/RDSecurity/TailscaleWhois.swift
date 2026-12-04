@@ -38,6 +38,19 @@ public struct TailscaleSelf: Sendable, Equatable {
     }
 }
 
+/// How this Mac currently reaches a peer (`Peer[…].CurAddr` / `Relay` in `tailscale status`).
+public struct TailscalePath: Sendable, Equatable {
+    /// A direct UDP path (also one through a peer relay). `false`: through a DERP relay.
+    public var isDirect: Bool
+    /// The DERP region in use (`"nyc"`), when relayed.
+    public var relayRegion: String?
+
+    public init(isDirect: Bool, relayRegion: String? = nil) {
+        self.isDirect = isDirect
+        self.relayRegion = relayRegion
+    }
+}
+
 public enum WhoisResult: Sendable, Equatable {
     case peer(TailscalePeer)
     /// Tailscale answered, and it does not know that address.
@@ -81,6 +94,36 @@ public enum TailscaleJSON {
         return TailscaleSelf(
             userID: userID, addresses: own["TailscaleIPs"] as? [String] ?? [], dnsName: trimmedDNSName(own["DNSName"]),
             running: root["BackendState"] as? String == "Running")
+    }
+
+    /// The path to the peer that has `peerAddress`, from the output of `tailscale status --json`.
+    ///
+    /// Direct if the peer has a current address (`CurAddr`); otherwise relayed through the DERP
+    /// region in `Relay`. An idle peer shows as relayed until traffic has found the direct path,
+    /// which is also how its first packets travel.
+    /// - Returns: `nil` if no peer has that address, or Tailscale names neither an address nor a relay for it.
+    public static func parsePath(_ status: Data, peerAddress: String) throws(TailscaleJSONError) -> TailscalePath? {
+        let root = try object(status)
+        guard let wanted = addressBytes(peerAddress) else { return nil }
+        guard let peers = root["Peer"] as? [String: Any] else { return nil }
+        for case let peer as [String: Any] in peers.values {
+            let addresses = peer["TailscaleIPs"] as? [String] ?? []
+            guard addresses.contains(where: { addressBytes($0) == wanted }) else { continue }
+            if let current = peer["CurAddr"] as? String, !current.isEmpty { return TailscalePath(isDirect: true) }
+            if let relay = peer["Relay"] as? String, !relay.isEmpty { return TailscalePath(isDirect: false, relayRegion: relay) }
+            return nil
+        }
+        return nil
+    }
+
+    /// An IP literal as its bytes, so two spellings of one IPv6 address compare equal.
+    private static func addressBytes(_ text: String) -> [UInt8]? {
+        guard !text.contains("%"), text.utf8.count <= 45 else { return nil }
+        var v4 = in_addr()
+        if inet_pton(AF_INET, text, &v4) == 1 { return withUnsafeBytes(of: &v4) { Array($0) } }
+        var v6 = in6_addr()
+        if inet_pton(AF_INET6, text, &v6) == 1 { return withUnsafeBytes(of: &v6) { Array($0) } }
+        return nil
     }
 
     private static func object(_ data: Data) throws(TailscaleJSONError) -> [String: Any] {

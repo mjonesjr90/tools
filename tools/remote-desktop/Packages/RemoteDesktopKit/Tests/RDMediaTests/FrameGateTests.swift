@@ -23,6 +23,26 @@ import Testing
         #expect(!gate.tryEnter())
     }
 
+    @Test func countsEnteredRefusedAndAbandoned() {
+        let gate = FrameGate(limit: 2)
+        #expect(gate.counters == FrameGate.Counters())
+        #expect(gate.tryEnter())
+        #expect(gate.tryEnter())
+        #expect(!gate.tryEnter())
+        #expect(!gate.tryEnter())
+        #expect(gate.counters == FrameGate.Counters(entered: 2, refused: 2, abandoned: 0))
+        // One frame was sent, the other the encoder dropped.
+        gate.leave()
+        gate.leave(abandoned: true)
+        #expect(gate.counters == FrameGate.Counters(entered: 2, refused: 2, abandoned: 1))
+        #expect(gate.inFlight == 0)
+        // A leave without an enter counts nothing.
+        gate.leave(abandoned: true)
+        #expect(gate.counters.abandoned == 1)
+        #expect(gate.tryEnter())
+        #expect(gate.counters.entered == 3)
+    }
+
     @Test func limitIsAtLeastOne() {
         #expect(FrameGate(limit: 0).limit == 1)
         #expect(FrameGate().limit == FrameGate.defaultLimit)

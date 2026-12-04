@@ -3,7 +3,7 @@
 Control a MacBook Pro from an iPhone, iPhone Duo or iPad from anywhere, over [Tailscale](https://tailscale.com).
 On iPhone Duo, partially folding it like a laptop turns the bottom half into a keyboard and trackpad.
 
-**Status:** M3 (secure pairing) done: the Mac's screen streams to the iPhone over Tailscale, the phone controls the Mac as a trackpad, by direct touch, and with an on-screen or hardware keyboard, and only devices paired by QR code can connect, over Tailscale only. See [docs/PLAN.md](docs/PLAN.md) for the full plan, architecture, and milestones.
+**Status:** M4 (feels native) done: the Mac's screen streams to the iPhone over Tailscale in HEVC at a bitrate that adapts to the link, and the phone draws the Mac's pointer locally, zooms with a pinch, and reconnects by itself. The phone controls the Mac as a trackpad, by direct touch, and with an on-screen or hardware keyboard. Only devices paired by QR code can connect, and only over Tailscale. See [docs/PLAN.md](docs/PLAN.md) for the full plan, architecture, and milestones.
 
 ## Layout
 
@@ -48,8 +48,27 @@ Both apps sign automatically with team `DS9LN4472U`. Bundle IDs: `com.malcomjone
 4. In the agent's menu choose **Pair New Device…**. This turns on **Listening** (on the Mac's Tailscale address
    only) and shows a QR code that is good for one device and 2 minutes. If the macOS firewall asks, allow
    incoming connections.
-5. Run the **RemoteDesktop** scheme on the iPhone, tap **Add Mac**, and scan the code (or use **Copy Code** on the
+5. Install the iOS app from TestFlight (*Tandem Remote Desktop*; see [docs/TESTFLIGHT.md](docs/TESTFLIGHT.md)) or run the **RemoteDesktop** scheme on the iPhone. Tap **Add Mac**, and scan the code (or use **Copy Code** on the
    Mac and **Paste Code** on the phone). The Mac then appears in the phone's list; tap it to connect.
+
+### Updating the agent
+
+`scripts/deploy-agent.sh` builds the agent, swaps it into `~/Applications`, and checks it within 30 s: it's running, it's listening on Tailscale, and a loopback self-test gets screen frames. If any check fails, it puts the previous build back. It won't deploy while a viewer is connected, or deploy a build signed differently, since that would lose Screen Recording and Keychain access. `scripts/deploy-agent.sh --rollback` restores the previous build by hand.
+
+### Video and network (M4)
+
+- **Codec:** HEVC when both sides can, otherwise H.264. The phone has an **H.264 Only** switch, and after three HEVC decode errors in 5 s it falls back by itself.
+- **Bitrate:** the Mac adapts bitrate, frame rate and, as a last resort, resolution to the link, from how fast frames actually leave. Ceilings:
+  - 3 Mbit/s and 30 fps through a Tailscale relay (DERP)
+  - **Cellular Limit** on the phone: 8 Mbit/s by default
+  - 1.5 Mbit/s in Low Data Mode
+
+  A dropped link doesn't lower the resolution, and quality returns within seconds of the link coming back.
+- **Picture size:** the stream matches the phone's pixels, and grows when you zoom in (on cellular, up to the 1.5× step).
+- **Pointer:** drawn on the phone at its predicted position, using the Mac's own cursor shapes.
+- **Reconnect:** in the background the connection is kept for 20 s with video stopped. After a drop, the phone reconnects by itself, showing the last picture under "Reconnecting…". The same phone reconnecting replaces its own stale session, instead of getting "busy". The Mac keeps capture warm for 20 s after a viewer leaves, so the Screen Recording indicator stays on that long.
+- **Stats overlay:** the input mode menu → **Statistics** → Compact or Detailed.
+- **Rate log:** for tuning, `defaults write com.malcomjones.remotedesktop.agent rd.rateLog -bool YES` makes the agent write `~/Library/Application Support/RemoteDesktopAgent/rate.csv`. `-rd.rateControl fixed` turns adaptation off.
 
 ### Security
 

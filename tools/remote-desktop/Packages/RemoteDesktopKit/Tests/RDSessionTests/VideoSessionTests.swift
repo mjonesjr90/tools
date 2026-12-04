@@ -18,10 +18,11 @@ import Testing
 
         static func start(
             listenOn: any Transport, connectWith: (any Transport)? = nil,
-            configuration: ClientSession.Configuration = Samples.client(video: Samples.start)
+            configuration: ClientSession.Configuration = Samples.client(video: Samples.start),
+            agent: AgentSession.Configuration = Samples.agent()
         ) async throws -> Streaming {
             let source = FakeVideoSource()
-            let harness = try await Harness.start(listenOn: listenOn, source: source)
+            let harness = try await Harness.start(listenOn: listenOn, configuration: agent, source: source)
             let client = ClientSession(
                 transport: connectWith ?? listenOn, endpoint: harness.endpoint, configuration: configuration)
             let run = Task { await client.run() }
@@ -199,6 +200,156 @@ import Testing
             return
         }
         #expect(config.epoch == 1 && config.width == 1280 && config.fps == 60)
+        try await session.finish()
+    }
+
+    @Test func stopVideoStopsTheSourceAndVideoResumesOnTheSameConnection() async throws {
+        let session = try await Streaming.start(listenOn: InMemoryTransport())
+        let frames = session.client.frames
+        let first = Task { try await collectFrames(1, from: frames) }
+        try await session.source.emitWhenPossible(sourceFrame(0, keyframe: true))
+        _ = try await first.value
+
+        await session.client.stopVideo()
+        guard case .ready = await session.client.state else {
+            Issue.record("expected ready after stopVideo")
+            return
+        }
+        try await eventually { await session.source.stopCount == 1 }
+        // The session is still there: the same connection carries the next request.
+
+        await session.client.requestVideo(Samples.start)
+        try await eventually {
+            if case .streaming(_, let config) = await session.client.state { config.epoch == 1 } else { false }
+        }
+        let second = Task { try await collectFrames(1, from: frames) }
+        try await session.source.emitWhenPossible(sourceFrame(1, keyframe: true))
+        let resumed = try await second.value
+        #expect(resumed[0].epoch == 1 && resumed[0].frameID == 1)
+        #expect(await session.source.startRequests.count == 2)
+        try await session.finish()
+    }
+
+    @Test func aStopVideoDuringASlowStartStopsTheSourceAndAnnouncesNothing() async throws {
+        let transport = InMemoryTransport()
+        let source = FakeVideoSource(startDelay: .milliseconds(150))
+        let harness = try await Harness.start(listenOn: transport, source: source)
+        let connection = try await transport.connect(to: harness.endpoint)
+        let control = FramedStream(try await connection.openStream(.control, direction: .bidirectional))
+        try await control.send(.hello(Samples.hello))
+        try await control.send(.startVideo(Samples.start))
+        try await control.send(.stopVideo(StopVideo()))
+        try await control.send(.ping(Ping(id: 1, sentAt: 1)))
+        try await eventually { await source.stopCount == 1 }
+        #expect(await source.startRequests.count == 1)
+        // Then a start that goes through: its config is the first one the viewer sees.
+        var again = Samples.start
+        again.fps = 24
+        try await control.send(.startVideo(again))
+        let config: VideoConfig = try await within {
+            for try await message in control.controlMessages() {
+                if case .videoConfig(let config) = message { return config }
+            }
+            throw TransportError.connectionClosed
+        }
+        #expect(config.fps == 24)
+        await connection.close(.normal)
+        _ = try await within { try await harness.agentResult.value }
+    }
+
+    /// The M3 phone's order: `startVideo` only after the ack. And the agent advertises `stopVideo`.
+    @Test func theM3StartOrderStillWorks() async throws {
+        var configuration = Samples.client(video: Samples.start)
+        configuration.pipelineStart = false
+        let log = EventLog()
+        let source = FakeVideoSource()
+        let transport = InMemoryTransport()
+        let harness = try await Harness.start(listenOn: transport, source: source)
+        let client = ClientSession(transport: transport, endpoint: harness.endpoint, configuration: configuration)
+        let events = client.events
+        let watcher = Task { for await event in events { log.append(event) } }
+        let run = Task { await client.run() }
+        try await eventually { log.isStreaming }
+        let states = log.all.compactMap { event -> String? in
+            guard case .state(let state) = event else { return nil }
+            switch state {
+            case .ready: return "ready"
+            case .startingVideo: return "startingVideo"
+            case .streaming: return "streaming"
+            default: return nil
+            }
+        }
+        #expect(states == ["startingVideo", "streaming"] || states == ["ready", "startingVideo", "streaming"])
+        guard case .streaming(let ack, _) = await client.state else {
+            Issue.record("expected streaming")
+            return
+        }
+        #expect(ack.capabilities.features.contains(Capabilities.stopVideoFeature))
+        await client.stop()
+        _ = try await within { await run.value }
+        _ = try await within { try await harness.agentResult.value }
+        watcher.cancel()
+        await harness.listener.stop()
+    }
+
+    @Test func agentStatsCountWhatWasSentAndSkipped() async throws {
+        let session = try await Streaming.start(
+            listenOn: InMemoryTransport(), agent: Samples.agent(statsInterval: .milliseconds(40)))
+        let agent = try await session.harness.agent.value
+        let frames = session.client.frames
+        let collector = Task { try await collectFrames(20, from: frames) }
+        for index in 0..<20 { try await session.source.emitWhenPossible(sourceFrame(index, keyframe: index == 0, payloadSize: 1000)) }
+        _ = try await collector.value
+        // The source skipped whatever the gate refused, and the encoder "dropped" two frames.
+        let gate = try #require(await session.source.gates.last)
+        #expect(gate.tryEnter() && gate.tryEnter())
+        gate.leave(abandoned: true)
+        gate.leave(abandoned: true)
+        let refused = gate.counters.refused
+
+        let stats = try await firstEvent(in: agent.agentStats) { stats -> AgentStats? in
+            stats.framesDroppedByEncoder == 2 ? stats : nil
+        }
+        #expect(stats.targetBitrate == session.config.bitrate && stats.targetFps == session.config.fps)
+        // 20 frames of a kind byte, a 24-byte header and 1000 bytes; the keyframe adds an 11-byte parameter-set section.
+        // (A runner that stalled for a second has already let some of them slide out of the window.)
+        #expect(stats.encodedFps <= 20 && stats.sentBitrate <= (20 * 1025 + 11) * 8)
+        if stats.encodedFps == 20 { #expect(stats.sentBitrate == (20 * 1025 + 11) * 8) }
+        #expect(stats.framesSkipped == refused)
+        #expect(stats.scale == 1 && stats.path == .unknown && stats.state == "fixed")
+        #expect(stats.sendDelayMs >= 0 && stats.sendDelayMs < 1000 * Double(ciSlack))
+        try await session.finish()
+        // The stream ends with the session.
+        try await within { for await _ in agent.agentStats {} }
+    }
+
+    @Test func bothSidesRecordTheConnectTimeline() async throws {
+        let session = try await Streaming.start(listenOn: InMemoryTransport())
+        let agent = try await session.harness.agent.value
+        var early = await session.client.timeline
+        #expect(early.firstFrameMs == nil)
+        let frames = session.client.frames
+        let collector = Task { try await collectFrames(2, from: frames) }
+        try await session.source.emitWhenPossible(sourceFrame(0, keyframe: true))
+        try await session.source.emitWhenPossible(sourceFrame(1))
+        _ = try await collector.value
+        try await eventually { await agent.timeline.firstFrameMs != nil }
+
+        for timeline in [await session.client.timeline, await agent.timeline] {
+            let points = [timeline.connectedMs, timeline.establishedMs, timeline.configuredMs, timeline.firstFrameMs].compactMap { $0 }
+            #expect(points.count == 4)
+            #expect(points == points.sorted())
+            #expect(points.allSatisfy { $0 >= 0 && $0 < 10_000 * Double(ciSlack) })
+        }
+        #expect(await agent.timeline.connectedMs == 0)
+        // Each point is recorded once: more frames and a restart change nothing.
+        early = await session.client.timeline
+        await session.client.requestVideo(Samples.start)
+        try await eventually { await session.source.startRequests.count == 2 }
+        try await eventually {
+            if case .streaming(_, let config) = await session.client.state { config.epoch == 1 } else { false }
+        }
+        #expect(await session.client.timeline == early)
         try await session.finish()
     }
 

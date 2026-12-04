@@ -25,11 +25,16 @@ struct LoopbackPair: Sendable {
     /// Port for the loopback viewer's own agent; the real agent uses 7300 on Tailscale, the input self-test 7301.
     static let viewerPort: UInt16 = 7302
 
-    /// A screen-streaming agent on 127.0.0.1 that serves one viewer at a time until cancelled.
-    func runScreenAgent(port: UInt16 = viewerPort, name: String) async throws {
-        let listener = try await QUICTransport(tls: agentTLS).listen(on: .loopback(port: port))
+    /// A screen-streaming agent on 127.0.0.1 that serves one viewer at a time until cancelled, configured
+    /// as the real agent (adaptive rate control, HEVC). `link` simulates a slower network (M4-DESIGN §4.4);
+    /// `onStats` gets the session's `AgentStats`.
+    func runScreenAgent(port: UInt16 = viewerPort, name: String, link: ThrottledTransport.Link = .unlimited,
+                        warmWindow: Duration = .zero,
+                        onStats: @escaping @Sendable (AgentStats) -> Void = { _ in }) async throws {
+        let transport = ThrottledTransport(QUICTransport(tls: agentTLS), link: link)
+        let listener = try await transport.listen(on: .loopback(port: port))
         do {
-            try await serve(listener, name: name)
+            try await serve(listener, name: name, source: ScreenVideoSource(warmWindow: warmWindow), onStats: onStats)
         } catch {
             await listener.stop()
             throw error
@@ -37,14 +42,19 @@ struct LoopbackPair: Sendable {
         await listener.stop()
     }
 
-    private func serve(_ listener: any TransportListener, name: String) async throws {
+    private func serve(_ listener: any TransportListener, name: String, source: ScreenVideoSource,
+                       onStats: @escaping @Sendable (AgentStats) -> Void) async throws {
         for try await connection in listener.connections {
-            let session = AgentSession(
-                connection: connection,
-                configuration: .init(agentName: name,
-                                     capabilities: Capabilities(maxVideoWidth: 3840, maxVideoHeight: 2160)),
-                source: ScreenVideoSource(), inputSink: nil)
+            var configuration = AgentController.sessionConfiguration()
+            configuration.agentName = name
+            let session = AgentSession(connection: connection, configuration: configuration,
+                                       source: source, inputSink: nil)
+            let stats = Task {
+                for await stats in session.agentStats { onStats(stats) }
+            }
             _ = await session.run()
+            stats.cancel()
+            if Task.isCancelled { await source.shutdown() }
             if Task.isCancelled { break }
         }
     }

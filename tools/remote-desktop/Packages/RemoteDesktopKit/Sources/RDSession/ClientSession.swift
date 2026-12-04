@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 import RDInput
 import RDMedia
@@ -37,6 +38,9 @@ public actor ClientSession {
         /// hello, is taken as the agent refusing this device's certificate (`.notPaired`). The
         /// transport cannot tell a refusal from any other close, so timing has to.
         public var refusalWindow: Duration
+        /// Send `startVideo` right behind `hello` instead of waiting for the ack (M4): one round
+        /// trip less to the first frame. Works with every agent; `false` keeps the M3 order.
+        public var pipelineStart = true
 
         public init(
             hello: Hello, video: StartVideo? = nil, handshakeTimeout: Duration = .seconds(5),
@@ -90,6 +94,12 @@ public actor ClientSession {
     /// latest value is kept for a slow consumer. **Single consumer.** Finishes when the session ends.
     public nonisolated let stats: AsyncStream<ClientStats>
 
+    /// What the agent says about its side of the link (M4): target and sent bitrate, frame rate,
+    /// path, rate-control state. About once a second while streaming, from an agent that has it,
+    /// and only if this side's `Hello` lists `Capabilities.agentStatsFeature`. Only the latest
+    /// value is kept for a slow consumer. **Single consumer.** Finishes when the session ends.
+    public nonisolated let agentStats: AsyncStream<AgentStats>
+
     public private(set) var state: State = .idle
     /// The agent's latest `inputStatus`, or `nil` if it has not sent one (it has no input support,
     /// or this side's hello did not list `"input"`).
@@ -100,6 +110,9 @@ public actor ClientSession {
     /// The endpoint the session is connected through, once it is. With several endpoints the app
     /// can remember which one worked.
     public private(set) var connectedEndpoint: Endpoint?
+    /// How long this session took to get going, from the start of `run()` (M4).
+    public private(set) var timeline = ConnectTimeline()
+    private var runStartedAt: ContinuousClock.Instant?
 
     private let transport: any Transport
     private let endpoints: [Endpoint]
@@ -121,6 +134,7 @@ public actor ClientSession {
 
     private let frameContinuation: AsyncStream<EncodedFrame>.Continuation
     private let statsContinuation: AsyncStream<ClientStats>.Continuation
+    private let agentStatsContinuation: AsyncStream<AgentStats>.Continuation
     private var reorder: FrameReorderBuffer
     private var inboundTask: Task<Void, Never>?
     private var videoTimerTask: Task<Void, Never>?
@@ -128,13 +142,20 @@ public actor ClientSession {
     private var overflowDropped: UInt64 = 0
     private var smoothedLatencyMs: Double?
     private var lastStatsSent: ContinuousClock.Instant?
+    private var network: String?
+    private var constrained: Bool?
 
     private struct InputState {
         var outbox = InputOutbox()
         /// False until the input stream is open, and again once it has failed: events are dropped.
         var isOpen = false
+        var predictor = CursorPredictor()
+        var shapes: [UInt16: CursorShape] = [:]
+        var cursorLocal = false
     }
     private let input = Mutex(InputState())
+    /// More pointer images than an agent keeps IDs for; reaching it empties the cache.
+    private static let maxCursorShapes = 64
     /// Wakes the input sender. One pending wake-up is enough, however many events are waiting.
     private let inputSignal: AsyncStream<Void>
     private let inputSignalContinuation: AsyncStream<Void>.Continuation
@@ -165,6 +186,7 @@ public actor ClientSession {
         (frames, frameContinuation) = AsyncStream.makeStream(
             bufferingPolicy: .bufferingOldest(configuration.frameBufferLimit))
         (stats, statsContinuation) = AsyncStream.makeStream(bufferingPolicy: .bufferingNewest(1))
+        (agentStats, agentStatsContinuation) = AsyncStream.makeStream(bufferingPolicy: .bufferingNewest(1))
         (inputSignal, inputSignalContinuation) = AsyncStream.makeStream(bufferingPolicy: .bufferingNewest(1))
     }
 
@@ -172,6 +194,7 @@ public actor ClientSession {
     public func run() async -> SessionEndReason {
         guard case .idle = state else { return endReason ?? .stopped }
         if stopRequested { return finish(.stopped) }
+        runStartedAt = .now
         setState(.connecting)
 
         var attempt: (any TransportConnection)?
@@ -197,6 +220,7 @@ public actor ClientSession {
             return finish(endReason ?? failure)
         }
         self.connection = connection
+        mark(\.connectedMs)
         let connectedAt = ContinuousClock.now
         if stopRequested {
             await connection.close(.normal)
@@ -208,7 +232,8 @@ public actor ClientSession {
             let control = FramedStream(try await connection.openStream(.control, direction: .bidirectional))
             self.control = control
             setState(.handshaking)
-            await perform(handshake.start(hello: configuration.hello, request: configuration.video))
+            await perform(handshake.start(
+                    hello: configuration.hello, request: configuration.video, pipelined: configuration.pipelineStart))
             armTimeout()
             for try await message in control.controlMessages() {
                 await handle(message)
@@ -273,9 +298,59 @@ public actor ClientSession {
     /// has reached `inputSeq`.
     public nonisolated var hasPendingInput: Bool { input.withLock { !$0.outbox.isEmpty } }
 
+    // MARK: Local cursor (M4)
+
+    /// Where to draw the Mac's pointer when the stream has none in it.
+    public struct CursorState: Sendable, Equatable {
+        /// Normalized 0…1 over the streamed display.
+        public var x: Double
+        public var y: Double
+        /// The Mac's pointer is on the streamed display, as of the agent's last report.
+        public var visible: Bool
+        /// Look the image up with `cursorShape(_:)`. 0, or an ID without a shape: draw the arrow.
+        public var shapeID: UInt16
+
+        public init(x: Double, y: Double, visible: Bool, shapeID: UInt16) {
+            self.x = x
+            self.y = y
+            self.visible = visible
+            self.shapeID = shapeID
+        }
+    }
+
+    /// The pointer's position **predicted** from the agent's last report and every move sent or
+    /// queued since (`CursorPredictor`), so it follows the finger without waiting for a round
+    /// trip. `nil` before the agent's first report and while the pointer is on another display.
+    /// Cheap and lock-protected: read it once per display frame.
+    public nonisolated var cursor: CursorState? {
+        input.withLock { state in
+            guard let position = state.predictor.position(adding: state.outbox.waiting) else { return nil }
+            return CursorState(
+                x: position.x, y: position.y, visible: state.predictor.isVisible, shapeID: state.predictor.shapeID)
+        }
+    }
+
+    /// A pointer image the agent has sent in this session.
+    public nonisolated func cursorShape(_ id: UInt16) -> CursorShape? {
+        input.withLock { $0.shapes[id] }
+    }
+
+    /// The current stream has no pointer in it (`VideoConfig.cursor == "local"`): draw `cursor`.
+    /// False while no video is streaming.
+    public nonisolated var isCursorLocal: Bool { input.withLock { $0.cursorLocal } }
+
     /// Asks for video, or changes the request, on an established session.
     public func requestVideo(_ request: StartVideo) async {
         await perform(handshake.requestVideo(request))
+        armTimeout()
+    }
+
+    /// Stops video but keeps the connection, the input stream and the pings (M4): for a short
+    /// stay in the background. The session goes back to `.ready`; `requestVideo` resumes with a
+    /// keyframe. Does nothing unless video is running or starting, and nothing against an agent
+    /// that does not list the `"stopVideo"` feature (disconnect instead, as M3 does).
+    public func stopVideo() async {
+        await perform(handshake.stopVideo())
         armTimeout()
     }
 
@@ -293,9 +368,27 @@ public actor ClientSession {
         }
     }
 
+    /// Tells the agent what kind of network this device is on (M4): `"wifi"`, `"cellular"`,
+    /// `"wired"`, `"other"`, or `nil` for unknown, and whether Low Data Mode is on. The agent
+    /// lowers its bitrate ceiling on cellular and in Low Data Mode. Travels in `ClientStats`: at
+    /// once while streaming, otherwise with the first stats of the next stream. An agent from
+    /// before M4 ignores it.
+    public func setNetwork(_ network: String?, constrained: Bool) async {
+        guard network != self.network || constrained != self.constrained else { return }
+        self.network = network
+        self.constrained = constrained
+        guard endReason == nil, case .streaming = state else { return }
+        lastStatsSent = .now
+        let stats = videoStats
+        statsContinuation.yield(stats)
+        try? await control?.send(.stats(stats))
+    }
+
     /// The video counters so far.
     public var videoStats: ClientStats {
         var stats = counters
+        stats.network = network
+        stats.constrained = constrained
         stats.framesDropped = reorder.droppedCount + overflowDropped
         stats.latencyMs = smoothedLatencyMs ?? 0
         stats.rttMs = estimator.latest?.smoothedRttMs ?? 0
@@ -369,6 +462,7 @@ public actor ClientSession {
                     overflowDropped += 1
                 } else {
                     counters.lastFrameID = frame.frameID
+                    mark(\.firstFrameMs)
                 }
             case .requestKeyframe:
                 needsKeyframe = true
@@ -426,20 +520,36 @@ public actor ClientSession {
         guard let stream = try? await connection.openStream(.input, direction: .bidirectional) else { return }
         input.withLock { $0.isOpen = true }
         let events = eventContinuation
-        let reader = Task {
-            var decoder = FrameDecoder(maxPayloadSize: InputCodec.maxPayloadSize)
-            while let chunk = try? await stream.receive(atMost: 16 * 1024) {
+        let reader = Task { [self] in
+            // Large enough for a pointer image.
+            var decoder = FrameDecoder(maxPayloadSize: InputCodec.maxAgentPayloadSize)
+            while let chunk = try? await stream.receive(atMost: 64 * 1024) {
                 guard let frames = try? decoder.append(chunk.data) else { return }
-                // Only the newest report in a batch matters.
-                if let report = frames.reversed().lazy.compactMap({ try? InputCodec.decodeReport($0) }).first {
-                    events.yield(.cursor(report))
+                // A shape comes before the first report that names it. Only the newest report
+                // in a batch matters.
+                let shapes = frames.compactMap { try? InputCodec.decodeShape($0) }
+                let report = frames.reversed().lazy.compactMap({ try? InputCodec.decodeReport($0) }).first
+                if !shapes.isEmpty || report != nil {
+                    input.withLock { state in
+                        for shape in shapes {
+                            if state.shapes.count >= Self.maxCursorShapes, state.shapes[shape.id] == nil { state.shapes.removeAll() }
+                            state.shapes[shape.id] = shape
+                        }
+                        if let report { state.predictor.received(report) }
+                    }
                 }
+                if let report { events.yield(.cursor(report)) }
                 if chunk.endOfStream { return }
             }
         }
         for await _ in inputSignal {
             // Everything that piled up while the previous send was in flight goes out as one write.
-            let batch = input.withLock { $0.outbox.drain() }
+            let batch = input.withLock { state in
+                // Numbered and handed to the predictor in one step: `cursor` never counts a move twice.
+                let batch = state.outbox.drain()
+                for item in batch { state.predictor.sent(seq: item.seq, item.event) }
+                return batch
+            }
             guard !batch.isEmpty else { continue }
             var data = Data()
             for item in batch { data.append(contentsOf: InputCodec.encode(item.event, seq: item.seq).encoded()) }
@@ -452,6 +562,7 @@ public actor ClientSession {
         input.withLock {
             $0.isOpen = false
             $0.outbox.removeAll()
+            $0.predictor.reset()
         }
         reader.cancel()
     }
@@ -473,6 +584,8 @@ public actor ClientSession {
             guard status != inputStatus else { break }
             inputStatus = status
             eventContinuation.yield(.inputStatus(status))
+        case .agentStats(let stats):
+            agentStatsContinuation.yield(stats)
         default:
             await perform(handshake.receive(message))
             armTimeout()
@@ -485,9 +598,11 @@ public actor ClientSession {
             case .send(let message):
                 try? await control?.send(message)
             case .established(let ack):
+                mark(\.establishedMs)
                 startPinging()
                 startInput(agent: ack.capabilities)
             case .configured:
+                mark(\.configuredMs)
                 startVideoTimer()
             case .videoFailed(let failure):
                 // The state change (back to ready) is published first, so a consumer that resets
@@ -549,11 +664,29 @@ public actor ClientSession {
         try? await control.send(.ping(Ping(id: nextPingID, sentAt: now())))
     }
 
+    /// Records the first time a point of the timeline is reached.
+    private func mark(_ point: WritableKeyPath<ConnectTimeline, Double?>) {
+        guard timeline[keyPath: point] == nil, let runStartedAt else { return }
+        timeline[keyPath: point] = (ContinuousClock.now - runStartedAt).milliseconds
+    }
+
     // MARK: State
 
     private func setState(_ newState: State) {
         guard newState != state else { return }
         state = newState
+        input.withLock { input in
+            if case .streaming(_, let config) = newState {
+                input.cursorLocal = config.cursor == StartVideo.cursorLocal
+                if let width = config.displayWidthPoints, let height = config.displayHeightPoints {
+                    input.predictor.setDisplay(pointSize: CGSize(width: width, height: height))
+                } else {
+                    input.predictor.setDisplay(pointSize: nil)
+                }
+            } else {
+                input.cursorLocal = false
+            }
+        }
         eventContinuation.yield(.state(newState))
     }
 
@@ -563,6 +696,7 @@ public actor ClientSession {
         eventContinuation.finish()
         frameContinuation.finish()
         statsContinuation.finish()
+        agentStatsContinuation.finish()
         return reason
     }
 }

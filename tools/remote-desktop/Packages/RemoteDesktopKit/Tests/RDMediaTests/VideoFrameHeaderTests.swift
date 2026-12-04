@@ -47,6 +47,39 @@ enum Frames {
         ])
     }
 
+    @Test func codecBitsRoundTrip() throws {
+        for codec in VideoCodec.allCases {
+            for keyframe in [true, false] {
+                var frame = Frames.make(9, keyframe: keyframe)
+                frame.codec = codec
+                if codec == .hevc, keyframe { frame.parameterSets = [Data([0x40, 1]), Data([0x42, 1]), Data([0x44, 1])] }
+                let bytes = try VideoFrameCoding.encode(frame)
+                #expect(try VideoFrameCoding.decode(bytes) == frame)
+                let flags = try VideoFrameHeader(parsing: bytes).flags
+                #expect(flags.codec == codec)
+                #expect(flags.contains(.keyframe) == keyframe)
+            }
+        }
+        #expect(VideoFrameHeader.Flags(codec: .h264).rawValue == 0)
+        #expect(VideoFrameHeader.Flags(codec: .hevc).rawValue == 0x10)
+        #expect(VideoFrameHeader.Flags.codecMask.rawValue == 0x30)
+    }
+
+    /// An M3 agent writes only bits 0 and 1, so everything it sends reads as H.264; and an M4
+    /// agent sending H.264 writes the same bytes M3 did (`goldenBytesForAKeyframe`).
+    @Test func anM3HeaderDecodesAsH264AndReservedCodecsAreRefused() throws {
+        var bytes = try VideoFrameCoding.encode(Frames.make(3, keyframe: true))
+        #expect(bytes[1] == 0b11)
+        #expect(try VideoFrameCoding.decode(bytes).codec == .h264)
+        for reserved: UInt8 in [2, 3] {
+            bytes[1] = 0b11 | (reserved << 4)
+            #expect(throws: VideoFrameError.unsupportedCodec(reserved)) { try VideoFrameCoding.decode(bytes) }
+        }
+        // Bits this build has no name for (2, 3, 6, 7) are kept and ignored.
+        bytes[1] = 0b1100_1111
+        #expect(try VideoFrameCoding.decode(bytes).codec == .h264)
+    }
+
     @Test(arguments: [0, 1, 2, 3])
     func roundTrip(parameterSetCount: Int) throws {
         var frame = Frames.make(77, keyframe: parameterSetCount > 0)
