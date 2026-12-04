@@ -1062,3 +1062,10 @@ healthy link and a mostly still screen that stayed at 0.4–0.54 Mbit/s and half
   overuse; with the tests' shortened timers a stalled machine let the controller reach the floor and step the
   resolution, and the restart lost the frames not yet emitted. The test now runs the controller's real timers
   (and its viewer waits 8 s for a late frame).
+
+**Step 19: device acceptance, 2026-12-04, iPhone Duo, TestFlight builds 202612040057 and 202612040105.**
+- The owner's checklist passed: HEVC with the stats overlay, sharper picture and the rotation re-request, background resume, reconnect after airplane mode, pinch-zoom with follow and Fit, the local pointer with the Mac's shapes, and the cellular ceiling.
+- Two bugs found, both fixed:
+  - The session toolbar menu flickered, because `SessionView` read the 1 Hz stats and the per-frame viewport. Fixed in e549358: the overlays read through `Isolated`, and `isZoomed` is stored.
+  - Zoomed text was soft. An airplane-mode outage had walked the resolution down to 0.5, and a still screen never recovered it. Fixed in the rate controller in 9811760; the owner confirmed crisp text afterwards.
+- Not tried: an iPad, and a forced relay path. The constants are tuned only by that one trace.
