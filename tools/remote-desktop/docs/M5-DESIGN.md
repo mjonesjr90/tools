@@ -11,10 +11,12 @@ Nothing is drawn in the fold or under a camera, the system toolbar is right on e
 the stream's resolution follows each pose with one restart.
 
 **Shape of the milestone:** app layout only. **No wire change, no agent change, no Mac step.** Two small pure
-types go into the package so the layout rules are tested with `swift test`.
+types go into the package so the layout rules are tested with `swift test`, and `TrackpadInterpreter` learns the
+three-finger swipes.
 
-**Not in M5:** three-finger swipes and tap-and-a-half drag (Q4), the iPad docked deck (M10), the display picker
-(M6), any change to the trackpad or keyboard interpreters.
+**Not in M5:** the iPad docked deck (M10), the display picker (M6), three-finger *drag*, any change to the
+keyboard interpreter. The owner's answers (§5) added the laptop pose's own control row and the three-finger
+swipes; the text below is updated for them.
 
 Markers: **[V]** = read in the Xcode 27.2 iOS SDK (`SwiftUICore` / `SwiftUI` `.swiftinterface`, their `.swiftdoc`
 comments, UIKit headers). **[V, run]** = seen in a throwaway app on the **iPhone Duo simulator, iOS 27.2** (§6).
@@ -27,15 +29,18 @@ comments, UIKit headers). **[V, run]** = seen in a throwaway app on the **iPhone
 | Container | `ArrangementView { InputDeckView } secondary: { RemoteScreenView }` with `.arrangementViewStyle(.overlay)`, as PLAN §2.5. The system does the posing: layered when flat, screen on top / deck below when folded like a laptop, screen leading / deck trailing when folded like a book **[V, run]**. No posture code of our own. |
 | Where it sits | **Inside** the session's `NavigationStack`, as its root content, inside the existing `fullScreenCover`. This differs from PLAN §2.5 ("outside any `NavigationStack`"): both were run, and only this one keeps the toolbar a vertical bar in the book pose (§2.3). |
 | How the deck knows its pose | `@Environment(\.overlayArrangementZIndex)`: the primary view reads **1 when layered, 0 when side by side** **[V, run]**. Laptop vs. book is decided from the deck's own size, not from the hinge. |
-| Deck contents | Layered: today's keyboard overlay, toggled from the toolbar. Laptop: keyboard above, trackpad below, both always shown. Book (or any deck too narrow for 34 pt keys): trackpad with the compact key row under it; the toolbar's keyboard button puts the full keyboard over the trackpad. Chosen by a pure `DeckLayout` (§3.1). |
+| Deck contents | Layered: today's keyboard overlay, toggled from the toolbar. Laptop: keyboard above, trackpad below; the Keyboard button swaps that for a full-deck trackpad with the key row. Book (or any deck too narrow for 34 pt keys): trackpad with the compact key row under it; the toolbar's keyboard button puts the full keyboard over the trackpad. Chosen by a pure `DeckLayout` (§3.1). |
 | Picture placement | A pure `ScreenPlacement` picks the rectangle the picture is fitted into: the whole pane when the picture touches no toolbar band and no active camera region, otherwise the pane less those bands (§3.1). Replaces `.ignoresSafeArea()` on the screen view. |
 | Fold | Nothing of ours spans it. The arrangement leaves the 40 pt division empty **[V, run]**; a black background shows there. Overlays (badge, banner, stats) move into the screen pane. |
 | Cameras | Active `.occlusion` regions are passed to `ScreenPlacement`. On the simulator they always lie inside a toolbar band (§2.2), so this is a second line of defence. |
-| Toolbar | System `toolbar` only. Every item is an image-labelled `Button` or `Menu`, which is what the vertical bar accepts **[V, doc]**. `visibilityPriority` keeps Disconnect and Keyboard longest. The keyboard button is hidden in the laptop pose. |
-| Resolution | No new mechanism. The screen view reports the placement rectangle's size to `SessionModel.setViewSize`; M4's 400 ms debounce and "same picture, no restart" rule do the rest. One restart per pose change (§3.4). |
+| Toolbar | System `toolbar` in the flat, book and outer-display poses. Every item is an image-labelled `Button` or `Menu`, which is what the vertical bar accepts **[V, doc]**. `visibilityPriority` keeps Disconnect and Keyboard longest. |
+| Laptop pose controls (Q1 = B) | The navigation bar and the status bar are hidden and the screen pane draws its own **36 pt control row** at its top: Disconnect, Fit (while zoomed), Input Mode, Keyboard, Shortcuts. The picture is fitted into the 669 × 419.5 pt under it (§3.1). The one custom bar in the app. |
+| Deck trackpad (Q3) | Always a `TrackpadInterpreter` (relative pointer, taps, two-finger scroll, drags, swipes), whatever input mode the screen half is in. |
+| Laptop gestures (Q5) | **Three-finger swipes are recognised in `TrackpadInterpreter` and leave it as ordinary key events on the existing input stream**: up ⌃↑ (Mission Control), down ⌃↓ (App Exposé), fingers left ⌃→ and right ⌃← (next / previous space). The same chords the Shortcuts menu has sent since M2, so **no agent change, no protocol change, no new Mac permission**. Because they are `.input` outputs, the deck trackpad and the flat overlay trackpad both get them with no view code. **Tap-and-a-half drag already exists** (M2 §4.2, on by default, with a lift grace); M5 only keeps it on in the deck. |
+| Resolution | No new mechanism. The screen view reports the placement rectangle's size to `SessionModel.setViewSize`; M4's 400 ms debounce and "same picture, no restart" rule do the rest. One restart per pose change (§3.5). |
 | Session across poses | Kept. Views keep their identity and the scene stays active through fold, unfold and the switch between displays **[V, run]**. |
 | Deployment target | **27.0 → 27.1**: every API in this milestone is `anyAppleOS 27.1` **[V]** (Q2). The only project-file edit. |
-| Wire, agent, package products | Unchanged. Two new files in `RDInput`. |
+| Wire, agent, package products | Unchanged. Two new files and one extended file in `RDInput`. |
 
 ## 2. What the system does (measured)
 
@@ -114,18 +119,29 @@ centred, fitted picture is **largest and touches no keep-out**; if none qualifie
 | Outer landscape 678 × 466 (82 / 84 / 34 / 0) | 594 × 384 | 591 × 384 | 1774 × 1152 |
 | Open landscape 951 × 669 (82 / 0 / 34 / 84) | 867 × 587 | 867 × 563 | 2602 × 1690 |
 | Open portrait 669 × 951 (82 / 0 / 34 / 0) | whole pane | 669 × 434.5 | 2008 × 1304 |
-| Laptop screen pane 669 × 455.5 (82 / 0 / 0 / 0) | 669 × 373.5 | 575 × 373.5 | 1726 × 1122 |
+| Laptop screen pane 669 × 455.5, bars hidden, control row passed as top inset (36 / 0 / 0 / 0) | 669 × 419.5 | 646 × 419.5 | 1938 × 1260 |
+| The same for a 16 : 10 Mac (3456 × 2160) | 669 × 419.5 | 669 × 418 | 2008 × 1256 |
+| Laptop screen pane with the system bar (82 / 0 / 0 / 0), kept as a test only | 669 × 373.5 | 575 × 373.5 | 1726 × 1122 |
 | Book screen pane 455.5 × 669 (82 / 0 / 34 / 0) | whole pane | 455.5 × 296 | 1368 × 888 |
 
 These rows are the unit tests. Zoom does not enter: a zoomed picture is clipped to the content rect.
+
+**The 669 × 418 pt of the owner's answer holds for a 16 : 10 display.** The Mac streams 3024 × 1964 (1.54 : 1,
+taller because of the menu-bar strip beside the notch), so at full width its picture is 434.5 pt tall and leaves
+21 pt, too thin to touch. With a 36 pt row the picture is **646 × 419.5 pt, 97 % of the width**. The row's height
+is `DeckLayout.Metrics.controlRowHeight`; the app passes it to `ScreenPlacement` as the top inset, so the
+placement API does not change.
 
 ```swift
 /// What the input deck shows for a size (docs/M5-DESIGN.md §3.1). Rectangles are in the deck's points.
 public enum DeckLayout: Sendable, Equatable {
     case hidden                                        // layered, keyboard off: draws nothing, takes no touches
     case overlay(keyboard: CGRect)                     // layered, keyboard on: the M2 overlay at the bottom edge
-    case full(keyboard: CGRect, trackpad: CGRect)      // side by side with room for both
-    case compact(trackpad: CGRect, keyRow: CGRect, keyboard: CGRect?)   // keyboard non-nil when toggled on: over the trackpad
+    case full(keyboard: CGRect, trackpad: CGRect)      // side by side: the laptop deck
+    case compact(trackpad: CGRect, keyRow: CGRect, keyboard: CGRect?)   // keyboard non-nil: it covers the trackpad
+
+    /// The laptop pose: the screen pane hides the system bars and draws the control row.
+    public var isLaptop: Bool { get }
 
     public struct Metrics: Sendable, Equatable {
         public var minKeyWidth: CGFloat = 34        // below this a full keyboard is not always shown
@@ -134,12 +150,15 @@ public enum DeckLayout: Sendable, Equatable {
         public var keyRowHeight: CGFloat = 48
         public var spacing: CGFloat = 8
         public var overlayHeight: CGFloat = 260     // today's `idealHeight`
+        public var controlRowHeight: CGFloat = 36   // the laptop pose's control row, in the screen pane
         public init()
     }
 
     /// - size: the deck's size inside its safe area.
     /// - isLayered: `overlayArrangementZIndex > 0`.
-    public static func resolve(size: CGSize, isLayered: Bool, showsKeyboard: Bool,
+    /// - keyboardToggled: the Keyboard button's state. Layered: show the overlay. Side by side: the
+    ///   opposite of what the size gives by default.
+    public static func resolve(size: CGSize, isLayered: Bool, keyboardToggled: Bool,
                                layout: KeyboardLayout = .macANSI, metrics: Metrics = .init()) -> DeckLayout
 }
 ```
@@ -148,26 +167,68 @@ public enum DeckLayout: Sendable, Equatable {
 - Side by side: key unit = width ÷ `layout.width` (15 for `macANSI`). `.full` when the unit is at least
   `minKeyWidth` and the keyboard (unit × 0.9 × `layout.height()`) leaves `minTrackpadHeight` under it: keyboard at
   the top (next to the fold), trackpad below it across the full width. Otherwise `.compact`: key row at the
-  bottom, trackpad above it, and with `showsKeyboard` the keyboard (function row dropped by its own rule) covers
-  the trackpad.
+  bottom, trackpad above it.
+- `keyboardToggled`, side by side: a deck that fits both becomes `.compact` with no keyboard (a full-deck
+  trackpad); a deck that does not gets the keyboard over its trackpad (function row dropped by the view's own
+  rule). `isLaptop` is true for a deck that fits both, toggled or not, so the control row does not come and go
+  with the button. The app clears the toggle when `isLayered` changes.
 - Expected: laptop deck 669 × 421.5 → `.full`, 44.6 pt keys, keyboard 229 tall, trackpad 184.5 tall. Book deck
   371.5 × 553 → `.compact` (24.8 pt keys), trackpad 497 tall.
 - The trackpad spans the deck instead of being "sized like a MacBook trackpad" (PLAN §2.5): pointer travel is
   worth more than a palm rest that does nothing.
 
-### 3.2 iOS views
+### 3.2 Laptop gestures: `TrackpadInterpreter`
+
+```swift
+/// What a three-finger swipe sends, by the direction the fingers move. `nil` sends nothing.
+public struct ThreeFingerSwipes: Sendable, Equatable {
+    public var up: KeyChord? = .missionControl      // ⌃↑
+    public var down: KeyChord? = .appWindows        // ⌃↓, App Exposé
+    public var left: KeyChord? = .spaceRight        // ⌃→: the desktop follows the fingers
+    public var right: KeyChord? = .spaceLeft        // ⌃←
+    public init()
+    public static let off: ThreeFingerSwipes        // all nil: three fingers are ignored, as before M5
+}
+
+extension TrackpadConfiguration {
+    public var threeFingerSwipes: ThreeFingerSwipes     // default: the four chords above
+    public var swipeDistance: CGFloat                   // 40 pt of centroid travel
+    public var swipeLandingWindow: TimeInterval         // 0.3 s from the first finger to the third
+}
+```
+
+- **Recognition.** Three fingers down within `swipeLandingWindow` of the first, with no drag in progress, is a
+  swipe candidate; whatever one or two of them had begun (a few points of pointer travel, a scroll, a pinch) is
+  ended first, a scroll as `cancelled` with no momentum. When the three fingers' centroid has travelled
+  `swipeDistance`, the larger axis decides the direction and the chord is sent **once**: modifiers down, key
+  down, key up, modifiers up, as `TrackpadOutput.input`. Nothing more happens until every finger has lifted. A
+  fourth finger, a late third finger, or a lift before the distance: nothing is sent and no click follows.
+- **How it reaches the Mac.** As four `InputEvent.key` events on the input stream, injected by the agent like
+  any key. macOS acts on ⌃↑, ⌃↓, ⌃← and ⌃→ when the Mission Control shortcuts are on in System Settings →
+  Keyboard → Keyboard Shortcuts, which is the default; ⌃↑ from the Shortcuts menu passed M2's device test, the
+  other three are **[A]** until step 10. A private gesture or Dock API was not considered: it would need the
+  agent changed and is not supported.
+- **No new `TrackpadOutput` case**, on purpose: both touch views switch over it exhaustively, so a new case
+  would stop the iOS app compiling (as M4 step 13 did). No haptic either; a laptop trackpad gives none.
+- **Tap-and-a-half** needs nothing new: `tapAndAHalfEnabled` (tap, touch again within 0.25 s, move or stay: the
+  left button goes down; 0.3 s lift grace to reposition) is M2 code with tests. `DirectTouchInterpreter` is not
+  changed: these are trackpad gestures.
+
+### 3.3 iOS views
 
 ```swift
 // SessionView.streaming
 NavigationStack {
     ArrangementView {
-        InputDeckView(model: model, showsKeyboard: showsKeyboard, onLayout: { deckLayout = $0 })
+        InputDeckView(model: model, keyboardToggled: keyboardToggled, onLayout: { deckLayout = $0 })
     } secondary: {
         RemoteScreenView(model: model, capturesKeyboard: !showsTuning, showsStats: …)
     }
     .arrangementViewStyle(.overlay)
     .background(.black, ignoresSafeAreaEdges: .all)
     .navigationTitle(agentName) … .toolbar { sessionToolbar }
+    .toolbarVisibility(deckLayout.isLaptop ? .hidden : .automatic, for: .navigationBar)
+    .statusBarHidden(deckLayout.isLaptop)
 }
 ```
 
@@ -181,6 +242,12 @@ NavigationStack {
   rect, so they stay with the picture, off the fold and clear of the bars. Stats hide under a keyboard only
   when the deck is layered.
 - The chosen input mode still applies to the screen pane in the folded poses (Q3).
+- With `deckLayout.isLaptop` it draws `SessionControlRow` across its top, `controlRowHeight` tall, and passes
+  that height to `ScreenPlacement` as the top inset. The row holds the toolbar's items built from the same
+  closures (one `SessionControls` value shared by the toolbar and the row, so the two cannot drift): Disconnect
+  at the leading end, the rest trailing, each at least 44 pt wide, icons only with accessibility labels. Hiding
+  both bars removed the top inset and the status occlusion in the book pose **[V, run]**; the laptop pose is
+  **[A]** until step 5.
 
 **`InputDeckView`** (moves to `Input/InputDeckView.swift`):
 - Reads `overlayArrangementZIndex` and its size, resolves `DeckLayout`, reports it through `onLayout`, and
@@ -189,6 +256,8 @@ NavigationStack {
   `RemoteTrackpadView(…).trackpadStyle(.surface)` in the resolved rectangles; `.hidden` is
   `Color.clear.allowsHitTesting(false)`. Material background only when layered; opaque when side by side.
 - Both components stay standalone (`RDProtocol` + `RDInput` only); the deck is the one place that knows the model.
+- The deck's trackpad uses `model.inputConfiguration` and is a trackpad in every input mode (Q3): the mode
+  picker only changes the screen half.
 - A change of layout case sends `.releaseAll` (as hiding the keyboard does today), so no key stays down.
 
 **`SessionModel`**, three small changes:
@@ -199,7 +268,7 @@ NavigationStack {
   inner one is lit **[V, run]**; the scene's own `screen`, which `SessionModel` uses for the first request, was
   the lit one.
 
-### 3.3 Toolbar
+### 3.4 Toolbar
 
 - One `toolbar`, unchanged items: Disconnect, Fit (while zoomed), Input Mode menu, Keyboard, Shortcuts, and
   Trackpad Tuning in DEBUG. All are `Button(_:systemImage:)` or `Menu(_:systemImage:)`, so the automatic
@@ -208,10 +277,11 @@ NavigationStack {
 - `visibilityPriority(.high)` on Disconnect and Keyboard, `.low` on Fit and Tuning (`ToolbarItemVisibilityPriority`,
   iOS 27.0 **[V]**). Five items fit the outer display's bar in both orientations **[V, run]**; a sixth is the
   first to overflow there.
-- Keyboard is left out when `deckLayout` is `.full`. In `.compact` it toggles the keyboard over the trackpad.
-- `.toolbarBackground(.hidden, for: .navigationBar)` stays. No custom bars.
+- Keyboard sets `keyboardToggled` (§3.1) in every pose.
+- `.toolbarBackground(.hidden, for: .navigationBar)` stays. The laptop pose's control row (§3.3) is the only
+  custom bar.
 
-### 3.4 Resolution follows the pose
+### 3.5 Resolution follows the pose
 
 What M4 step 15 does today: `setViewSize` → 400 ms after the last change → build the box from the view size →
 skip the request if the agent's fit gives the same picture → `requestVideo`. With M5:
@@ -232,11 +302,13 @@ rule in `scheduleVideoUpdate`: a larger box after 400 ms, a smaller one after 1.
 
 **`swift test`:** the §3.1 table for `ScreenPlacement` (plus: an active occlusion outside every band forces the
 inset; no insets returns the pane; a zero aspect), `DeckLayout` (layered on / off; the two measured decks; the
-34 pt boundary; a deck too short for both; rectangles never overlap or leave the deck), and `VideoSizePolicy.box`
-for the six content sizes.
+34 pt boundary; a deck too short for both; the toggle in each pose; rectangles never overlap or leave the deck),
+`VideoSizePolicy.box` for the content sizes, and scripted touches for the swipes: each direction sends its chord
+once; fingers landing one by one; a swipe that began as a scroll cancels the scroll; too short, too late, a
+fourth finger, or `.off` send nothing; no click or drag follows; a cancel mid-swipe.
 
 **Duo simulator** (Device Hub poses, or `simctl`-driven posture; iOS 27.2). The simulator needs a picture
-without the Mac agent, so step 3 adds a DEBUG launch argument `-rd.demoSession YES`: a streaming `SessionModel`
+without the Mac agent, so step 4 adds a DEBUG launch argument `-rd.demoSession YES`: a streaming `SessionModel`
 with a still 3024 × 1964 test image in the display layer and input counted, not sent. Previews of `InputDeckView`
 at 669 × 421.5, 371.5 × 553 and 466 × 678.
 
@@ -244,7 +316,9 @@ at 669 × 421.5, 371.5 × 553 and 466 × 678.
 |---|---|
 | Screen and deck on the right sides; nothing but black in the fold | Laptop, book |
 | Picture clear of the toolbar, the status cluster and the camera; sizes match §3.1 | All six |
-| Toolbar axis and edge; all items reachable; Keyboard hidden in laptop | All six |
+| Toolbar axis and edge; all items reachable | Five poses |
+| No system bar; control row above the picture, every control works; Keyboard swaps the deck to a full trackpad | Laptop |
+| Three-finger swipe in the deck trackpad and over the flat picture shows the chord in the demo session's input count | Laptop, flat |
 | Keyboard overlay toggles; taps beside it reach the screen | Four flat poses |
 | Log shows one `video box` line per pose change, with the §3.1 numbers | Every transition, both directions |
 | No key stuck after folding with a key held; latched modifiers released | Flat ↔ laptop ↔ book |
@@ -252,7 +326,8 @@ at 669 × 421.5, 371.5 × 553 and 466 × 678.
 **iPhone Duo, TestFlight build** (`scripts/testflight.sh`): the same table with the real agent, plus what the
 simulator cannot show: typing on 45 pt keys with the lower half flat on a table; trackpad reach and the home
 indicator swipe at the deck's bottom edge; the fold angle at which the layout flips and whether it flaps;
-restarts per fold in the stats overlay; outer-display readability at 382 × 248; the session surviving close and
+restarts per fold in the stats overlay; the four swipes against the real Mac (Mission Control, App Exposé, both
+space directions) and that a three-finger landing never clicks or scrolls; the control row's 36 pt targets; outer-display readability at 382 × 248; the session surviving close and
 reopen; heat and battery over a ten-minute laptop session.
 
 ## 5. Open questions for the owner
@@ -287,6 +362,14 @@ Recommendation first in each.
 | 4 | **Outer display: picture beside the vertical bar** (382×248 pt in portrait). |
 | 5 | **Add three-finger swipes** (Mission Control, switching spaces) **and tap-and-a-half drag in M5**, in the deck trackpad and the flat overlay trackpad alike. |
 
+**What the answers changed** (the numbering above is the coordinator's: its 4 is Q5 here, its 5 is Q4):
+
+- Q1 = B: §1, §3.1 (the laptop rows and the aspect note: 646 × 419.5 pt for this Mac, 669 × 418 only at 16 : 10),
+  §3.3 (control row), §3.4, steps 6 and 8.
+- Q3: the deck trackpad is always a `TrackpadInterpreter` (§3.3).
+- Q4 here (gestures): §3.2 and step 3. Tap-and-a-half drag was already there; the question was wrong to list it
+  as missing.
+
 ## 6. What was verified, and how
 
 **Read in the Xcode 27.2 iOS SDK** (all `anyAppleOS 27.1` / `ios(27.1)` unless noted): `ArrangementView(primary:secondary:)`,
@@ -318,23 +401,27 @@ removed afterwards and the simulator left open and flat.
 | `.toolbarVisibility(.hidden)` and `.statusBarHidden()` in a folded pose | Top inset and status occlusion go; the vertical bar's inset stays. |
 | `UIScreen.main` vs. the scene's `screen` with the inner display lit | 466 × 678 vs. 951 × 669; scale 3 on both. |
 
-**Assumed, with the step that settles it:** the device flips the layout once per fold and at similar angles (9);
-the scene stays active on the real display switch (9); the inner camera's occlusion stays inactive while we do
-not use the camera (9); `GeometryReader` re-evaluates when a region's `isActive` changes without a size change
-(5; it did for the division); the home-indicator swipe does not fight a trackpad that stops at the bottom inset
-(6, 9); `ArrangementView` behaves on iPad as a plain layered view (4, on an iPad simulator).
+**Assumed, with the step that settles it:** the device flips the layout once per fold and at similar angles (10);
+the scene stays active on the real display switch (10); the inner camera's occlusion stays inactive while we do
+not use the camera (10); `GeometryReader` re-evaluates when a region's `isActive` changes without a size change
+(6; it did for the division); the home-indicator swipe does not fight a trackpad that stops at the bottom inset
+(7, 10); `ArrangementView` behaves on iPad as a plain layered view (5, on an iPad simulator); hiding the bars
+in the laptop pose frees the top of the screen pane as it did in the book pose (5); macOS acts on injected ⌃↓,
+⌃← and ⌃→ as it does on ⌃↑ (10).
 
 ## 7. Risks
 
 | # | Risk | Mitigation |
 |---|---|---|
-| **R1** | **The device is not the simulator**: the layout flaps near a threshold or passes through extra sizes, and every flip restarts the stream. | The 400 ms debounce already drops anything shorter. If restarts show on the device: larger box after 400 ms, smaller after 1.5 s (§3.4). The stats overlay's epoch and the `video box` log line make it visible. |
+| **R1** | **The device is not the simulator**: the layout flaps near a threshold or passes through extra sizes, and every flip restarts the stream. | The 400 ms debounce already drops anything shorter. If restarts show on the device: larger box after 400 ms, smaller after 1.5 s (§3.5). The stats overlay's epoch and the `video box` log line make it visible. |
 | R2 | `ArrangementView` inside the stack misbehaves on a later iOS, or Apple's "outside the stack" guidance turns out to matter. | Structure B is one move of the `NavigationStack` and was run. Last resort: our own two-pane layout from `onHingeChange` and the division region; both APIs are verified. |
 | R3 | Keys or picture too small: 25 pt keys in the book pose's keyboard, a 382 pt picture on the outer display. | The thresholds are `DeckLayout.Metrics`; the book pose defaults to trackpad + key row; pinch-zoom and follow-the-pointer work in every pose. Q1 and Q5 are the levers. |
 | R4 | A key or drag stays down across a fold. | Views are not rebuilt, so nothing is torn down by itself: the deck sends `.releaseAll` on every layout-case change; simulator check in §4. |
 | R5 | The home-indicator swipe or the system's edge gestures fire while using the deck's trackpad. | The trackpad ends at the bottom safe-area inset; device check. `defersSystemGestures(on: .bottom)` is the next step if needed. |
 | R6 | Raising the target drops a device still on iOS 27.0. | Q2; option (b) is a contained `#available` in `SessionView`. |
 | R7 | Each pose change costs a keyframe (200+ KiB) on cellular. | Accepted: it is one per fold, and the M4 rate controller gives a keyframe 2 s of grace. |
+| R8 | A swipe does nothing because the Mac's Mission Control shortcuts are off or remapped, or three fingers landing unevenly move the pointer or scroll first. | The chords are `ThreeFingerSwipes` values, so a remap is data; the README says which shortcuts must be on. The landing window ends what the first fingers began; its length and the 40 pt distance are configuration, tuned on the device. |
+| R9 | The custom control row drifts from the system toolbar, or its 36 pt targets are too small. | One `SessionControls` value feeds both; the height is a `Metrics` value and the picture gives up 1.5 pt of width per point of row. |
 
 ## 8. Implementation steps
 
@@ -344,19 +431,20 @@ Paths are relative to `tools/remote-desktop/`. `Kit/` = `Packages/RemoteDesktopK
 the installed agent is not touched.
 
 **Split:** [package] steps are the architect's; [ios-app] steps are the app engineer's. §3 is the contract; after
-steps 1–2 the iOS work can go straight through.
+steps 1–3 the iOS work can go straight through.
 
 | # | Tag | Step | Files |
 |---|---|---|---|
 | 1 | [package] | `ScreenPlacement` with the §3.1 table as tests. | `Kit/Sources/RDInput/ScreenPlacement.swift`; `Kit/Tests/RDInputTests/ScreenPlacementTests.swift` |
 | 2 | [package] | `DeckLayout` and `Metrics` with tests; `VideoSizePolicy` tests for the six content sizes. | `Kit/Sources/RDInput/DeckLayout.swift`; `Kit/Tests/RDInputTests/DeckLayoutTests.swift`, `VideoSizePolicyTests.swift` |
-| 3 | [ios-app] | Deployment target 27.1 (Q2). DEBUG `-rd.demoSession YES` (§4). | `Apps/iOS/RemoteDesktop.xcodeproj/project.pbxproj`; `iOS/SessionModel.swift`, `HostsView.swift` |
-| 4 | [ios-app] | **Go/no-go.** `SessionView.streaming` becomes the §3.2 structure with today's deck and screen views unchanged inside it. Check in the simulator: six poses, panes on the right sides, toolbar as §2.1, keyboard overlay still works flat. Also an iPad simulator. | `iOS/SessionView.swift` |
-| 5 | [ios-app] | `RemoteScreenView`: content rect from `ScreenPlacement`, occlusion regions, layers and direct touch framed to it, `setViewSize(contentRect.size)`, badge / banner / stats moved in. `displayScale` for the box. | `iOS/RemoteScreenView.swift`, `SessionView.swift`, `SessionModel.swift`, `StatsOverlay.swift` |
-| 6 | [ios-app] | `InputDeckView` in its own file: z-index and size → `DeckLayout`, the three drawn cases, `releaseAll` on a case change, `onLayout`. `SessionModel.pinch(_:anchor:)` and following while the deck has a trackpad. Previews at the measured sizes. | `iOS/Input/InputDeckView.swift` (new), `RemoteScreenView.swift`, `SessionModel.swift`, `Input/RemoteTrackpadView.swift` |
-| 7 | [ios-app] | Toolbar: priorities, Keyboard per `deckLayout`, check both bars on both displays. | `iOS/SessionView.swift`, `Input/ShortcutsMenu.swift` |
-| 8 | [ios-app] | Resolution: walk every transition in the simulator and compare the `video box` log with §3.1; no code unless it differs. | `iOS/SessionModel.swift` |
-| 9 | [ios-app] | **Device acceptance** (§4) from a TestFlight build; tune `Metrics`; R1's rule only if the device needs it; then docs: PLAN decisions log, README, §9 below. | `docs/PLAN.md`, `README.md`, `docs/M5-DESIGN.md` |
+| 3 | [package] | Three-finger swipes: `ThreeFingerSwipes`, the three configuration values, the `threeFingers` mode in `TrackpadInterpreter`; scripted touch tests. On by default, so the M4 views already send them. | `Kit/Sources/RDInput/TrackpadInterpreter.swift`; `Kit/Tests/RDInputTests/ThreeFingerSwipeTests.swift` |
+| 4 | [ios-app] | Deployment target 27.1 (Q2). DEBUG `-rd.demoSession YES` (§4). | `Apps/iOS/RemoteDesktop.xcodeproj/project.pbxproj`; `iOS/SessionModel.swift`, `HostsView.swift` |
+| 5 | [ios-app] | **Go/no-go.** `SessionView.streaming` becomes the §3.3 structure with today's deck and screen views unchanged inside it. Check in the simulator: six poses, panes on the right sides, toolbar as §2.1, keyboard overlay still works flat; hiding both bars in the laptop pose frees the top of the screen pane. Also an iPad simulator. | `iOS/SessionView.swift` |
+| 6 | [ios-app] | `RemoteScreenView`: content rect from `ScreenPlacement`, occlusion regions, layers and direct touch framed to it, `setViewSize(contentRect.size)`, badge / banner / stats moved in. `displayScale` for the box. | `iOS/RemoteScreenView.swift`, `SessionView.swift`, `SessionModel.swift`, `StatsOverlay.swift` |
+| 7 | [ios-app] | `InputDeckView` in its own file: z-index and size → `DeckLayout`, the drawn cases, `releaseAll` on a case change, `onLayout`, the toggle cleared on a pose change. `SessionModel.pinch(_:anchor:)` and following while the deck has a trackpad. Previews at the measured sizes. | `iOS/Input/InputDeckView.swift` (new), `RemoteScreenView.swift`, `SessionModel.swift`, `Input/RemoteTrackpadView.swift` |
+| 8 | [ios-app] | Controls: `SessionControls` shared by the toolbar and the new `SessionControlRow`; bars hidden and the row shown when `deckLayout.isLaptop`; toolbar priorities; check both bars on both displays. A "Three-Finger Swipes" toggle in the tuning sheet. | `iOS/SessionView.swift`, `SessionControlRow.swift` (new), `Input/ShortcutsMenu.swift`, `Input/TrackpadTuningView.swift` |
+| 9 | [ios-app] | Resolution: walk every transition in the simulator and compare the `video box` log with §3.1; no code unless it differs. | `iOS/SessionModel.swift` |
+| 10 | [ios-app] | **Device acceptance** (§4) from a TestFlight build; tune `Metrics` and the swipe values; R1's rule only if the device needs it; then docs: PLAN decisions log, README (the Mac shortcuts the swipes need), §9 below. | `docs/PLAN.md`, `README.md`, `docs/M5-DESIGN.md` |
 
 ## 9. Implementation notes and deviations
 
