@@ -511,7 +511,7 @@ final class SessionModel {
     func didBecomeActive() {
         isInForeground = true
         endBackgroundTask()
-        clipboard.refresh()
+        defer { clipboard.becameActive() }
         if pausedInBackground, let session, let last = lastVideoRequest {
             // Still connected with video stopped: one round trip to a picture.
             pausedInBackground = false

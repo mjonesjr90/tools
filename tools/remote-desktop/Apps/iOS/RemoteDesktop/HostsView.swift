@@ -13,6 +13,8 @@ struct HostsView: View {
     @AppStorage(SessionSettings.clipboardAutoSendKey) private var clipboardAutoSend = false
     @AppStorage(SessionSettings.clipboardCellularImagesKey)
     private var clipboardCellularImages = SessionSettings.CellularClipboardImages.mib1
+    @AppStorage(SessionSettings.clipboardAutoSendNoteShownKey) private var autoSendNoteShown = false
+    @State private var showsAutoSendNote = false
     @State private var session = SessionModel()
     @State private var showingSession = false
     @State private var addingHost = false
@@ -99,6 +101,21 @@ struct HostsView: View {
                         .disabled(store.identity == nil)
                 }
             }
+        }
+        .onChange(of: clipboardAutoSend) { _, isOn in
+            // The first time only: why iOS will ask, and where to stop it asking.
+            if isOn, !autoSendNoteShown {
+                autoSendNoteShown = true
+                showsAutoSendNote = true
+            }
+        }
+        .alert("Allow Paste", isPresented: $showsAutoSendNote) {
+            Button("Open Settings") {
+                if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) }
+            }
+            Button("Later", role: .cancel) {}
+        } message: {
+            Text("iOS asks before an app reads what other apps copied. To send without being asked each time, set Paste from Other Apps to Allow in Remote Desktop's settings.")
         }
         .sheet(isPresented: $addingHost) {
             AddHostView { payload in await store.pair(payload) }

@@ -42,6 +42,12 @@ final class SessionClipboard {
     /// What the last send left out for its size, added to the next "Sent" line.
     @ObservationIgnored private var droppedNote: String?
     @ObservationIgnored private var changeTask: Task<Void, Never>?
+    /// The current session's handshake found that both sides share clipboards.
+    @ObservationIgnored private var isNegotiated = false
+    /// The app came back with a new clipboard before the session was established: send it once it is.
+    @ObservationIgnored private var pendingAutoSend = false
+    /// The count of the last automatic read, so a refused read isn't asked again for the same copy.
+    @ObservationIgnored private var lastAutoSendCount: Int?
     #if DEBUG
     /// The demo session: the panel works, sends are counted, nothing leaves the device.
     @ObservationIgnored private var isDemo = false
@@ -79,6 +85,7 @@ final class SessionClipboard {
     /// A new session (first connect or reconnect) carries this device's pasteboard.
     func attach(_ session: ClientSession) {
         self.session = session
+        isNegotiated = false
     }
 
     /// The handshake is done: whether the agent shares clipboards.
@@ -86,6 +93,8 @@ final class SessionClipboard {
         guard session === self.session else { return }
         if isAvailable != negotiated { isAvailable = negotiated }
         if !negotiated, agentStatus != nil { agentStatus = nil }
+        isNegotiated = negotiated
+        if negotiated, pendingAutoSend { autoSend() }
     }
 
     /// The network changed: the caps follow it (Q4).
@@ -98,6 +107,9 @@ final class SessionClipboard {
     /// The session is over for good (Disconnect, or a new host).
     func reset() {
         session = nil
+        isNegotiated = false
+        pendingAutoSend = false
+        lastAutoSendCount = nil
         #if DEBUG
         isDemo = false
         #endif
@@ -161,7 +173,7 @@ final class SessionClipboard {
             note = Note(text: "Nothing to send: the clipboard has no text or image", systemImage: "clipboard")
             return
         case .denied:
-            note = Note(text: "iOS didn't allow reading the clipboard", systemImage: "hand.raised")
+            note = Note(text: "iOS didn't allow reading the clipboard. Paste still sends it.", systemImage: "hand.raised")
             return
         case .content(let content):
             full = content
@@ -196,6 +208,32 @@ final class SessionClipboard {
         }
     }
 
+    // MARK: Automatic send (step 7)
+
+    /// The app is in front again. With *Send Automatically* on and a new clipboard, it goes to the Mac now, or
+    /// once the session is established if it is still connecting. This reads the pasteboard programmatically:
+    /// iOS asks *Allow Paste?* unless the owner chose *Allow* for the app (§2.1).
+    func becameActive() {
+        refresh()
+        guard SessionSettings.clipboardAutoSend, hasNewLocal,
+            UIPasteboard.general.changeCount != lastAutoSendCount
+        else { return }
+        if isNegotiated { autoSend() } else if session != nil { pendingAutoSend = true }
+    }
+
+    private func autoSend() {
+        pendingAutoSend = false
+        let count = UIPasteboard.general.changeCount
+        guard SessionSettings.clipboardAutoSend, count != lastHandledCount, PhonePasteboard.hasContent else { return }
+        lastAutoSendCount = count
+        let load = PhonePasteboard.loadTask(providers: UIPasteboard.general.itemProviders)
+        isBusy = true
+        Task {
+            await send(load.value, changeCount: count, force: false)
+            isBusy = false
+        }
+    }
+
     /// *Get Mac Clipboard*: the Mac's clipboard as it is now arrives like any copy.
     func requestMacClipboard() {
         #if DEBUG
@@ -215,6 +253,7 @@ final class SessionClipboard {
     func startDemo() {
         reset()
         isDemo = true
+        isNegotiated = true
         isAvailable = true
         agentStatus = ClipboardStatus()
         demoSends = 0

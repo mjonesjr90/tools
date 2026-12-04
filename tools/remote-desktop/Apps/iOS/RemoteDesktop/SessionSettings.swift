@@ -60,6 +60,8 @@ enum SessionSettings {
     static let clipboardFromMacKey = "rd.clipboardFromMac"
     static let clipboardAutoSendKey = "rd.clipboardAutoSend"
     static let clipboardCellularImagesKey = "rd.clipboardCellularImages"
+    /// Set once the note about iOS's *Allow Paste* question has been shown.
+    static let clipboardAutoSendNoteShownKey = "rd.clipboardAutoSendNoteShown"
 
     /// The Mac's copies arrive by themselves (`ClipboardPolicy.push`). On by default.
     static var clipboardFromMac: Bool { UserDefaults.standard.object(forKey: clipboardFromMacKey) as? Bool ?? true }
