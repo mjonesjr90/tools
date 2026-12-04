@@ -286,13 +286,13 @@ final class ScreenVideoSource: NSObject, VideoSource, @unchecked Sendable {
         let codec = VideoCodec(rawValue: request.codec) ?? .h264
         let configuration = VideoEncoder.Configuration(codec: codec, width: width, height: height, fps: fps,
                                                        bitrate: request.maxBitrate)
-        do {
-            return try VideoEncoder(configuration: configuration)
-        } catch where codec != .h264 {
-            var fallback = configuration
-            fallback.codec = .h264
-            return try VideoEncoder(configuration: fallback)
+        // No `catch where` on the typed throw: the Xcode 26.6 compiler crashes on it (CI).
+        if codec != .h264, let encoder = try? VideoEncoder(configuration: configuration) {
+            return encoder
         }
+        var fallback = configuration
+        fallback.codec = .h264
+        return try VideoEncoder(configuration: fallback)
     }
 
     struct DisplaySize {
