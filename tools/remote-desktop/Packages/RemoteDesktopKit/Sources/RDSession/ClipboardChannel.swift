@@ -263,6 +263,8 @@ actor ClipboardChannel {
         let summary = transfer.content.summary
         let count = await clipboard.changeCount()
         guard filter?.shouldWrite(digest, changeCount: count) != false else {
+            // Already on this clipboard: still reported, so a viewer that asked ("Get Mac Clipboard") hears back.
+            events.yield(.received(summary))
             await acknowledge(transfer.sequence, .unchanged, summary)
             return
         }

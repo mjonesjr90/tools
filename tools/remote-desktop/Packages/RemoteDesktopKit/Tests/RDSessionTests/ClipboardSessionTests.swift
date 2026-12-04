@@ -289,6 +289,8 @@ private final class ClipboardLog: Sendable {
         await rig.client.requestClipboard()
         try await eventually { [log = rig.macLog] in log.all.contains(.sent(ClipboardContent(text: "old mac").summary, .unchanged)) }
         #expect(rig.phone.written.count == 1)
+        // The phone still hears back, so its "Asking the Mac…" ends (device report, M7 step 8).
+        try await eventually { [log = rig.phoneLog] in log.received.count == 2 }
 
         rig.mac.copy(ClipboardContent(text: "p4ssw0rd"), skip: .concealed)
         await rig.client.requestClipboard()
