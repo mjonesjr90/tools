@@ -1038,3 +1038,25 @@ archive changes; they are not part of these steps.
 - Deviation: the arrow is drawn in code (a macOS-style black arrow with a white outline, 17 × 25 pt at 2×, hot spot at the tip), not an asset in `Assets.xcassets`.
 - Deviation: in direct touch the pointer is drawn the whole time; the predictor puts it under the finger at the touch (the newest unacknowledged absolute move), so "only after the first report following a touch" was left out. Revisit if it flickers on the device.
 - Untested until the device: everything visible (prediction feel, shapes from the Mac, pointer size at each zoom). Checked: build, and the arrow's outline rendered offscreen on this Mac.
+
+**Rate controller fix after the airplane-mode trace** (`rate.csv`, 2026-12-04 01:11–01:13: two outages, then a
+healthy link and a mostly still screen that stayed at 0.4–0.54 Mbit/s and half resolution for the session).
+
+- **An outage is not capacity.** The resolution steps down only on overuse while the link delivered at least a
+  quarter of the target over the last second (`Tuning.flowingShare`). The bitrate still falls during a stall.
+- **Recovery to the last good rate.** A run of decreases remembers the rate it started from (or, if an increase
+  less than 3 s earlier set it off while data was flowing, the rate before that increase). After 2 s without
+  overuse (`recoverAfter`) the rate goes back to it at × 1.25 a second, with no 70 % use rule and no 4 s
+  hold-off; state `rampUp`, reason `recover`. Above that rate the old rules apply unchanged.
+- **A blamed probe pauses probing** for 10 s (`probePause`): with the fast way back, a link at its limit would
+  otherwise be pushed over every 5 s instead of every 8.
+- **Resolution comes back on link health, changing §4.2** (which said 30 s and 2 × the minimum bitrate): one
+  step up after 10 s without overuse (`scaleUpAfter`), whatever the bitrate. A still screen never raises the
+  bitrate, so the bitrate rule kept a healthy link at half size for good. The 30 s wait (`scaleUpAfterFailure`)
+  applies only after a step up that was followed by overuse within 10 s.
+- **Encoder drops** are never overuse, and count as using the target, so a starved encoder at the floor makes
+  the rate grow (test `aStarvingEncoderCannotKeepTheRateAtTheFloor`). In the trace they were a symptom.
+- On the trace (`afterAnOutageTheRateComesBackInSeconds`, `anOutageIsNotCapacity`): the scale never leaves 1;
+  the target passes 1.7 Mbit/s 8 s after the last stalled second and is back at its old 2.9 Mbit/s 2 s later.
+- The HEVC loopback test's viewer now waits 8 s for a late frame: it timed out once in about 30 full runs
+  when the machine stalled for longer than the reorder buffer's 500 ms.

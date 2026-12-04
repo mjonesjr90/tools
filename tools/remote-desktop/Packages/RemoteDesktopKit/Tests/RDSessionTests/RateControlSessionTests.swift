@@ -405,9 +405,12 @@ import Testing
         let harness = try await Harness.start(
             listenOn: quic, configuration: Self.agent(.adaptive(), codecs: ["hevc", "h264"]), source: source)
         let request = StartVideo(codec: "hevc", maxWidth: width, maxHeight: height, fps: 30)
+        var patient = Samples.client(hello: Self.m4Hello, video: request)
+        // All 40 frames are wanted: a machine that stalls for half a second (the tests run in
+        // parallel) must not make the viewer give up on one that is merely late.
+        patient.reorder = .init(maxHeld: 64, maxWait: .seconds(8))
         let client = ClientSession(
-            transport: QUICTransport(tls: .insecure()), endpoint: harness.endpoint,
-            configuration: Samples.client(hello: Self.m4Hello, video: request))
+            transport: QUICTransport(tls: .insecure()), endpoint: harness.endpoint, configuration: patient)
         let run = Task { await client.run() }
         let config = try await firstEvent(in: client.events) { event -> VideoConfig? in
             if case .state(.streaming(_, let config)) = event { config } else { nil }

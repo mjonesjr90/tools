@@ -30,9 +30,13 @@ public struct VideoRate: Sendable, Equatable {
 ///   (so that is known), else to 0.75 × the target; then hold.
 /// - **Increase** after a quiet second, but only while the encoder is using the target: fast
 ///   (`rampUp`) until the first overuse or the ceiling, slowly (`steady`) afterwards.
+/// - **Recover** after a backoff: once overuse has stopped for two seconds, back to the last
+///   rate that worked at the fast pace, whether or not the screen is moving. An outage or a
+///   hiccup says nothing about the link once it is over.
 /// - **Frame rate** halves when the bitrate is too low for the picture at full rate.
-/// - **Resolution** steps down only at the minimum bitrate and the low frame rate, and back up
-///   after a long quiet time. Each step costs a keyframe.
+/// - **Resolution** steps down only at the minimum bitrate and the low frame rate, and only on
+///   overuse while data is getting through (a dead link is not a slow one). It steps back up
+///   after ten quiet seconds. Each step costs a keyframe.
 public struct RateController: Sendable {
     public struct Limits: Sendable, Equatable {
         public var minBitrate: Int
@@ -161,9 +165,24 @@ public struct RateController: Sendable {
         /// Step down after overuse has lasted this long at the floor (gaps up to `overuseGap` allowed)…
         public var scaleDownAfter: Duration = .seconds(5)
         public var overuseGap: Duration = .seconds(2)
-        /// …and back up after this long without overuse, above `scaleUpBitrateFactor` × the minimum.
-        public var scaleUpAfter: Duration = .seconds(30)
-        public var scaleUpBitrateFactor = 2.0
+        /// …counting only overuse while the link delivered at least this share of the target over
+        /// the last second. With nothing getting through, a smaller picture would not either.
+        public var flowingShare = 0.25
+        /// Step back up after this long without overuse…
+        public var scaleUpAfter: Duration = .seconds(10)
+        /// …or this long, if the last step up was followed by overuse within `scaleUpProbation`.
+        public var scaleUpAfterFailure: Duration = .seconds(30)
+        public var scaleUpProbation: Duration = .seconds(10)
+
+        /// After a backoff, this long without overuse starts the way back to the last good rate,
+        /// by `rampUpFactor` per `increaseInterval`, without the `usedShare` rule.
+        public var recoverAfter: Duration = .seconds(2)
+        /// A decrease this soon after an increase blames the increase: the rate before it was the good one.
+        /// (Only while data is flowing, as for the resolution.)
+        public var probeBlame: Duration = .seconds(3)
+        /// After an increase was blamed, the rate stays at the good one for this long before the
+        /// next probe above it, so a link at its limit is not pushed over every few seconds.
+        public var probePause: Duration = .seconds(10)
 
         /// A keyframe is many frames' worth of bytes and looks like overuse on a slow link:
         /// nothing is judged for this long after one is expected (stream start, resolution step).
@@ -193,6 +212,14 @@ public struct RateController: Sendable {
     private var floorOveruseSince: Duration?
     private var previousOveruseAt: Duration?
     private var lastScaleChangeAt: Duration = .zero
+    /// The rate to go back to after the current run of decreases: the last one that worked.
+    private var recoverTo: Int?
+    /// The bitrate before the last increase.
+    private var lastIncreaseFrom: Int?
+    private var noProbeBefore: Duration?
+    private var lastScaleUpAt: Duration?
+    /// The last step up in resolution was followed by overuse: the next one waits longer.
+    private var scaleUpFailed = false
 
     public init(limits: Limits, tuning: Tuning = Tuning()) {
         self.limits = limits
@@ -257,6 +284,7 @@ public struct RateController: Sendable {
             if let overuse = overuse(in: sample) {
                 lastOveruseAt = now
                 leftRampUp = true
+                if let lastScaleUpAt, now - lastScaleUpAt < tuning.scaleUpProbation { scaleUpFailed = true }
                 decrease(at: now, reason: overuse.reason, gateRefused: overuse.gateRefused)
                 stepScaleDownIfStuck(at: now)
             } else {
@@ -286,6 +314,11 @@ public struct RateController: Sendable {
     }
 
     /// - Returns: Why, and whether captures were refused (the pipeline was certainly backed up).
+    /// The link carried a real share of the target over the last second: it is slow, not gone.
+    private func isFlowing(at now: Duration) -> Bool {
+        delivered(at: now) >= tuning.flowingShare * Double(rate.bitrate)
+    }
+
     private func overuse(in sample: Sample) -> (reason: String, gateRefused: Bool)? {
         if let reason = gateOveruse(in: sample) { return (reason, true) }
         if let reason = otherOveruse(in: sample) { return (reason, false) }
@@ -320,6 +353,15 @@ public struct RateController: Sendable {
     private mutating func decrease(at now: Duration, reason: String, gateRefused: Bool) {
         guard rate.bitrate > limits.minBitrate else { return }
         if let lastDecreaseAt, now - lastDecreaseAt < tuning.decreaseHoldOff { return }
+        // The rate to come back to when this is over: what ran before this run of decreases, or
+        // before the probe that set it off. A decrease during the way back lowers it the same way.
+        // Only with data getting through: a link that just went away was not pushed over by a probe.
+        if let lastIncreaseAt, now - lastIncreaseAt < tuning.probeBlame, let lastIncreaseFrom, isFlowing(at: now) {
+            recoverTo = min(recoverTo ?? lastIncreaseFrom, lastIncreaseFrom)
+            noProbeBefore = now + tuning.probePause
+        } else if recoverTo == nil {
+            recoverTo = rate.bitrate
+        }
         let target = Double(rate.bitrate)
         // What was delivered is the link's rate only if the link was what held the sender back.
         let delivered = delivered(at: now)
@@ -331,14 +373,28 @@ public struct RateController: Sendable {
     }
 
     private mutating func increase(at now: Duration, sample: Sample) {
+        if let good = recoverTo, rate.bitrate >= min(good, limits.maxBitrate) { recoverTo = nil }
         guard rate.bitrate < limits.maxBitrate else { return }
+        if let lastIncreaseAt, now - lastIncreaseAt < tuning.increaseInterval { return }
+        if let good = recoverTo {
+            // The way back to a rate that worked needs no proof that the encoder uses the target:
+            // a still screen after an outage would otherwise stay at the floor.
+            if let lastOveruseAt, now - lastOveruseAt < tuning.recoverAfter { return }
+            lastIncreaseFrom = rate.bitrate
+            rate.bitrate = min(limits.maxBitrate, good, max(Int(Double(rate.bitrate) * tuning.rampUpFactor), rate.bitrate + 1))
+            lastIncreaseAt = now
+            lastReason = "recover"
+            if rate.bitrate >= min(good, limits.maxBitrate) { recoverTo = nil }
+            return
+        }
         if let lastDecreaseAt, now - lastDecreaseAt < tuning.increaseHoldOff { return }
         if let lastOveruseAt, now - lastOveruseAt < tuning.quietBeforeIncrease { return }
-        if let lastIncreaseAt, now - lastIncreaseAt < tuning.increaseInterval { return }
+        if let noProbeBefore, now < noProbeBefore { return }
         // A still screen sends almost nothing whatever the target is: nothing was learned about
         // the link, so the target stays. An encoder that drops frames is using all it was given.
         guard delivered(at: now) >= tuning.usedShare * Double(rate.bitrate) || sample.framesDroppedByEncoder > 0 else { return }
         let factor = leftRampUp ? tuning.steadyFactor : tuning.rampUpFactor
+        lastIncreaseFrom = rate.bitrate
         rate.bitrate = min(limits.maxBitrate, Int(Double(rate.bitrate) * factor))
         lastIncreaseAt = now
         lastReason = rate.bitrate >= limits.maxBitrate ? "ceiling" : "probe"
@@ -372,6 +428,9 @@ public struct RateController: Sendable {
     }
 
     private mutating func stepScaleDownIfStuck(at now: Duration) {
+        // A link that delivers nothing is gone, not slow: fewer pixels would not get through
+        // either, and when it comes back it is as good as before.
+        guard isFlowing(at: now) else { return }
         // Whether the trouble is continuous is decided by the overuse before this one.
         let continuous = previousOveruseAt.map { now - $0 <= tuning.overuseGap } ?? false
         previousOveruseAt = now
@@ -391,10 +450,11 @@ public struct RateController: Sendable {
 
     private mutating func stepScaleUpIfQuiet(at now: Duration) {
         guard let index = tuning.scaleSteps.firstIndex(of: rate.scale), index > 0 else { return }
-        guard Double(rate.bitrate) >= tuning.scaleUpBitrateFactor * Double(limits.minBitrate) else { return }
         let quietSince = max(lastOveruseAt ?? .zero, lastScaleChangeAt)
-        guard now - quietSince >= tuning.scaleUpAfter else { return }
+        guard now - quietSince >= (scaleUpFailed ? tuning.scaleUpAfterFailure : tuning.scaleUpAfter) else { return }
         changeScale(to: tuning.scaleSteps[index - 1], at: now)
+        lastScaleUpAt = now
+        scaleUpFailed = false
     }
 
     private mutating func changeScale(to scale: Double, at now: Duration) {
@@ -409,6 +469,8 @@ public struct RateController: Sendable {
 
     private func currentState(at now: Duration) -> State {
         if rate.bitrate <= limits.minBitrate, limits.minBitrate < limits.maxBitrate { return .floor }
+        // On the way back to the last good rate.
+        if recoverTo != nil, let lastIncreaseAt, let lastDecreaseAt, lastIncreaseAt > lastDecreaseAt { return .rampUp }
         if let lastDecreaseAt, now - lastDecreaseAt < tuning.increaseHoldOff { return .backoff }
         return leftRampUp ? .steady : .rampUp
     }
