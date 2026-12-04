@@ -140,8 +140,10 @@ public enum DeckLayout: Sendable, Equatable {
     case full(keyboard: CGRect, trackpad: CGRect)      // side by side: the laptop deck
     case compact(trackpad: CGRect, keyRow: CGRect, keyboard: CGRect?)   // keyboard non-nil: it covers the trackpad
 
-    /// The laptop pose: the screen pane hides the system bars and draws the control row.
-    public var isLaptop: Bool { get }
+    /// The laptop pose (a deck beside the screen that fits keyboard and trackpad, toggled or not):
+    /// the screen pane hides the system bars and draws the control row.
+    public static func isLaptop(size: CGSize, isLayered: Bool, layout: KeyboardLayout = .macANSI,
+                                metrics: Metrics = .init()) -> Bool
 
     public struct Metrics: Sendable, Equatable {
         public var minKeyWidth: CGFloat = 34        // below this a full keyboard is not always shown
@@ -170,8 +172,8 @@ public enum DeckLayout: Sendable, Equatable {
   bottom, trackpad above it.
 - `keyboardToggled`, side by side: a deck that fits both becomes `.compact` with no keyboard (a full-deck
   trackpad); a deck that does not gets the keyboard over its trackpad (function row dropped by the view's own
-  rule). `isLaptop` is true for a deck that fits both, toggled or not, so the control row does not come and go
-  with the button. The app clears the toggle when `isLayered` changes.
+  rule). `isLaptop(size:isLayered:)` is true for a deck that fits both, toggled or not, so the control row does
+  not come and go with the button. The app clears the toggle when `isLayered` changes.
 - Expected: laptop deck 669 × 421.5 → `.full`, 44.6 pt keys, keyboard 229 tall, trackpad 184.5 tall. Book deck
   371.5 × 553 → `.compact` (24.8 pt keys), trackpad 497 tall.
 - The trackpad spans the deck instead of being "sized like a MacBook trackpad" (PLAN §2.5): pointer travel is
@@ -220,15 +222,15 @@ extension TrackpadConfiguration {
 // SessionView.streaming
 NavigationStack {
     ArrangementView {
-        InputDeckView(model: model, keyboardToggled: keyboardToggled, onLayout: { deckLayout = $0 })
+        InputDeckView(model: model, keyboardToggled: keyboardToggled, onLayout: { deckLayout = $0; isLaptop = $1 })
     } secondary: {
         RemoteScreenView(model: model, capturesKeyboard: !showsTuning, showsStats: …)
     }
     .arrangementViewStyle(.overlay)
     .background(.black, ignoresSafeAreaEdges: .all)
     .navigationTitle(agentName) … .toolbar { sessionToolbar }
-    .toolbarVisibility(deckLayout.isLaptop ? .hidden : .automatic, for: .navigationBar)
-    .statusBarHidden(deckLayout.isLaptop)
+    .toolbarVisibility(isLaptop ? .hidden : .automatic, for: .navigationBar)
+    .statusBarHidden(isLaptop)
 }
 ```
 
@@ -242,7 +244,7 @@ NavigationStack {
   rect, so they stay with the picture, off the fold and clear of the bars. Stats hide under a keyboard only
   when the deck is layered.
 - The chosen input mode still applies to the screen pane in the folded poses (Q3).
-- With `deckLayout.isLaptop` it draws `SessionControlRow` across its top, `controlRowHeight` tall, and passes
+- With `isLaptop` it draws `SessionControlRow` across its top, `controlRowHeight` tall, and passes
   that height to `ScreenPlacement` as the top inset. The row holds the toolbar's items built from the same
   closures (one `SessionControls` value shared by the toolbar and the row, so the two cannot drift): Disconnect
   at the leading end, the rest trailing, each at least 44 pt wide, icons only with accessibility labels. Hiding
@@ -250,7 +252,7 @@ NavigationStack {
   **[A]** until step 5.
 
 **`InputDeckView`** (moves to `Input/InputDeckView.swift`):
-- Reads `overlayArrangementZIndex` and its size, resolves `DeckLayout`, reports it through `onLayout`, and
+- Reads `overlayArrangementZIndex` and its size, resolves `DeckLayout`, reports it and `isLaptop` through `onLayout`, and
   respects its own safe area (the vertical bar in the book pose, the home indicator in the laptop pose).
 - Draws `RemoteKeyboardView` (`.macANSI`, or `.compact` for the key row) and
   `RemoteTrackpadView(…).trackpadStyle(.surface)` in the resolved rectangles; `.hidden` is
@@ -442,10 +444,29 @@ steps 1–3 the iOS work can go straight through.
 | 5 | [ios-app] | **Go/no-go.** `SessionView.streaming` becomes the §3.3 structure with today's deck and screen views unchanged inside it. Check in the simulator: six poses, panes on the right sides, toolbar as §2.1, keyboard overlay still works flat; hiding both bars in the laptop pose frees the top of the screen pane. Also an iPad simulator. | `iOS/SessionView.swift` |
 | 6 | [ios-app] | `RemoteScreenView`: content rect from `ScreenPlacement`, occlusion regions, layers and direct touch framed to it, `setViewSize(contentRect.size)`, badge / banner / stats moved in. `displayScale` for the box. | `iOS/RemoteScreenView.swift`, `SessionView.swift`, `SessionModel.swift`, `StatsOverlay.swift` |
 | 7 | [ios-app] | `InputDeckView` in its own file: z-index and size → `DeckLayout`, the drawn cases, `releaseAll` on a case change, `onLayout`, the toggle cleared on a pose change. `SessionModel.pinch(_:anchor:)` and following while the deck has a trackpad. Previews at the measured sizes. | `iOS/Input/InputDeckView.swift` (new), `RemoteScreenView.swift`, `SessionModel.swift`, `Input/RemoteTrackpadView.swift` |
-| 8 | [ios-app] | Controls: `SessionControls` shared by the toolbar and the new `SessionControlRow`; bars hidden and the row shown when `deckLayout.isLaptop`; toolbar priorities; check both bars on both displays. A "Three-Finger Swipes" toggle in the tuning sheet. | `iOS/SessionView.swift`, `SessionControlRow.swift` (new), `Input/ShortcutsMenu.swift`, `Input/TrackpadTuningView.swift` |
+| 8 | [ios-app] | Controls: `SessionControls` shared by the toolbar and the new `SessionControlRow`; bars hidden and the row shown when `DeckLayout.isLaptop`; toolbar priorities; check both bars on both displays. A "Three-Finger Swipes" toggle in the tuning sheet. | `iOS/SessionView.swift`, `SessionControlRow.swift` (new), `Input/ShortcutsMenu.swift`, `Input/TrackpadTuningView.swift` |
 | 9 | [ios-app] | Resolution: walk every transition in the simulator and compare the `video box` log with §3.1; no code unless it differs. | `iOS/SessionModel.swift` |
 | 10 | [ios-app] | **Device acceptance** (§4) from a TestFlight build; tune `Metrics` and the swipe values; R1's rule only if the device needs it; then docs: PLAN decisions log, README (the Mac shortcuts the swipes need), §9 below. | `docs/PLAN.md`, `README.md`, `docs/M5-DESIGN.md` |
 
 ## 9. Implementation notes and deviations
 
 *(Filled in as steps land, as in M4 §15.)*
+
+**Steps 1–3 (package).**
+
+- `ScreenPlacement.pictureRect(in:aspect:)` is public too: the picture, fitted and centred in a rectangle. Sharing
+  an edge with a band is not touching it. Without a usable aspect the answer is the pane less its top and side
+  bands.
+- `DeckLayout.isLaptop(size:isLayered:layout:metrics:)` is a static function, not a property of the value: a
+  laptop deck toggled to a bare trackpad is `.compact`, like the book deck, and only the size tells them apart.
+  `Metrics.overlayMaxShare` (0.55) is the layered keyboard's limit.
+- Swipes: the third finger must land within 0.3 s of the **first**; a drag in progress is never turned into a
+  swipe (two more fingers end it, as before). Diagonals go to the larger axis, a tie to the vertical one. With
+  `ThreeFingerSwipes.off` the interpreter behaves exactly as before M5.
+- **The swipes are on by default and need no app code**: the M4 touch views pass `.input` outputs straight
+  through, so a rebuilt app sends them from the transparent trackpad surface already. `DirectTouchInterpreter`
+  is unchanged.
+- Tap-and-a-half needed no code; its M2 tests stand.
+- Checked: `swift test` and `CI=true swift test` (153 tests in `RDInput`), no warnings; the Mac agent and the
+  iOS app build unchanged (the iOS build's only warnings are the known iOS 27 deprecations in
+  `RDMedia/VideoDisplaySink.swift`, M4 §15).

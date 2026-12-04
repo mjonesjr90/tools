@@ -42,6 +42,33 @@ public enum TrackpadOutput: Sendable, Equatable {
     case pinchEnded
 }
 
+/// What a three-finger swipe on the trackpad sends, by the direction the fingers move
+/// (docs/M5-DESIGN.md §3.2). The chord travels as ordinary key events, so the Mac needs nothing
+/// new: it acts on them while its Mission Control keyboard shortcuts are on. `nil` sends nothing.
+public struct ThreeFingerSwipes: Sendable, Equatable {
+    /// Mission Control.
+    public var up: KeyChord? = .missionControl
+    /// The front app's windows (App Exposé).
+    public var down: KeyChord? = .appWindows
+    /// The next space: the desktop follows the fingers, so the space on the right comes in.
+    public var left: KeyChord? = .spaceRight
+    public var right: KeyChord? = .spaceLeft
+
+    public init() {}
+
+    public init(up: KeyChord?, down: KeyChord?, left: KeyChord?, right: KeyChord?) {
+        self.up = up
+        self.down = down
+        self.left = left
+        self.right = right
+    }
+
+    /// Three fingers do nothing, as before M5.
+    public static let off = ThreeFingerSwipes(up: nil, down: nil, left: nil, right: nil)
+
+    var isOff: Bool { self == .off }
+}
+
 /// Every tunable of the touch interpreters. Distances are in finger points, times in seconds.
 public struct TrackpadConfiguration: Sendable, Equatable {
     /// A finger must travel this far before the pointer starts to move.
@@ -82,6 +109,12 @@ public struct TrackpadConfiguration: Sendable, Equatable {
     public var pinchEnabled = false
     public var pinchDecisionTravel: CGFloat = 10
     public var pinchMinChange: CGFloat = 0.08
+    /// M5. Trackpad mode: three fingers swiping send a key chord, once per gesture. The third
+    /// finger must land within `swipeLandingWindow` of the first; the chord goes out when the
+    /// fingers' centroid has travelled `swipeDistance`, in the direction of the larger axis.
+    public var threeFingerSwipes = ThreeFingerSwipes()
+    public var swipeDistance: CGFloat = 40
+    public var swipeLandingWindow: TimeInterval = 0.3
 
     public init(
         moveSlop: CGFloat = 3, tapSlop: CGFloat = 6, tapMaxDuration: TimeInterval = 0.25,
@@ -269,7 +302,7 @@ public struct TrackpadInterpreter: Sendable {
         didSet { applyConfiguration() }
     }
 
-    private enum Mode { case idle, oneFinger, twoFingers, ignored }
+    private enum Mode { case idle, oneFinger, twoFingers, threeFingers, ignored }
     private enum Drag { case tapAndAHalf, hold }
 
     private var touches: [Int: TrackedTouch] = [:]
@@ -293,6 +326,8 @@ public struct TrackpadInterpreter: Sendable {
     private var centroid: CGPoint = .zero
     private var scroll = ScrollTracker()
     private var pinch = PinchTracker()
+    /// Three fingers: the swipe has sent its chord (or has none); nothing more until they lift.
+    private var swipeDone = false
     private var clicks = ClickCounter()
     /// Pointer travel in Mac points, so click counting can tell "same place" from "moved away".
     private var travel: CGPoint = .zero
@@ -329,6 +364,13 @@ public struct TrackpadInterpreter: Sendable {
             holdDeadline = nil
         }
         switch (wasEmpty ? Mode.idle : mode, touches.count) {
+        case (.idle, 3), (.oneFinger, 3), (.twoFingers, 3):
+            // A drag keeps its button; fingers that came too late are a resting hand, not a swipe.
+            if !configuration.threeFingerSwipes.isOff, drag == nil, time - sessionStart <= configuration.swipeLandingWindow {
+                enterThreeFingers(time: time, into: &out)
+            } else {
+                enterIgnored(time: time, into: &out)
+            }
         case (.idle, 1):
             mode = .oneFinger
             if drag != nil {
@@ -408,6 +450,16 @@ public struct TrackpadInterpreter: Sendable {
                     scale: configuration.scrollScale, into: &out)
                 centroid = now
             }
+        case .threeFingers:
+            guard !swipeDone, touches.count == 3 else { break }
+            let now = currentCentroid()
+            let dx = now.x - centroidStart.x
+            let dy = now.y - centroidStart.y
+            guard hypot(dx, dy) >= configuration.swipeDistance else { break }
+            swipeDone = true
+            let swipes = configuration.threeFingerSwipes
+            let chord = abs(dx) > abs(dy) ? (dx < 0 ? swipes.left : swipes.right) : (dy < 0 ? swipes.up : swipes.down)
+            if let chord { out += chord.events.map(TrackpadOutput.input) }
         case .idle, .ignored:
             break
         }
@@ -461,8 +513,9 @@ public struct TrackpadInterpreter: Sendable {
             } else if lifted.contains(where: { $0.maxDistance > configuration.tapSlop }) {
                 twoFingerTapPossible = false
             }
-        case .ignored:
-            if touches.isEmpty { mode = .idle }
+        case .threeFingers, .ignored:
+            // The fingers that stay down after a swipe do nothing until they have all lifted.
+            mode = touches.isEmpty ? .idle : .ignored
         case .idle:
             break
         }
@@ -529,6 +582,16 @@ public struct TrackpadInterpreter: Sendable {
         centroidStart = currentCentroid()
         centroid = centroidStart
         pinch.begin(touches)
+    }
+
+    /// Three fingers are down in time: whatever the first one or two had begun ends here.
+    private mutating func enterThreeFingers(time: TimeInterval, into out: inout [TrackpadOutput]) {
+        scroll.end(time: time, coast: false, cancelled: true, into: &out)
+        pinch.end(into: &out)
+        holdDeadline = nil
+        mode = .threeFingers
+        swipeDone = false
+        centroidStart = currentCentroid()
     }
 
     private mutating func enterIgnored(time: TimeInterval, into out: inout [TrackpadOutput]) {
