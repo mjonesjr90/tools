@@ -8,6 +8,7 @@ struct HostsView: View {
     @State private var store: HostStore
     @AppStorage(SessionSettings.lowFrameRateKey) private var lowFrameRate = false
     @AppStorage(SessionSettings.h264OnlyKey) private var h264Only = false
+    @AppStorage(SessionSettings.cellularLimitKey) private var cellularLimit = SessionSettings.CellularLimit.mbit8
     @State private var session = SessionModel()
     @State private var showingSession = false
     @State private var addingHost = false
@@ -42,10 +43,14 @@ struct HostsView: View {
                 Section {
                     Toggle("30 fps (for cellular)", isOn: $lowFrameRate)
                     Toggle("H.264 Only", isOn: $h264Only)
+                    Picker("Cellular Limit", selection: $cellularLimit) {
+                        ForEach(SessionSettings.CellularLimit.allCases) { Text($0.title).tag($0) }
+                    }
                 } header: {
                     Text("Video")
                 } footer: {
                     VStack(alignment: .leading, spacing: 4) {
+                        Text("On cellular the picture uses at most the limit; in Low Data Mode, 1.5 Mbit/s.")
                         Text(SessionSettings.canDecodeHEVC
                              ? "HEVC is used when the Mac can send it. H.264 only is for comparing, or if the picture breaks up."
                              : "This device has no HEVC hardware decoder, so it always uses H.264.")

@@ -92,6 +92,36 @@ final class SessionModel {
     /// Set when the app went to the background mid-session, so it reconnects on return.
     private var resumeOnForeground = false
 
+    // MARK: Reconnect and background (M4-DESIGN §8)
+
+    /// The stream shown on screen, kept while reconnecting or resuming so the last frame stays up.
+    struct ShownStream: Equatable {
+        var agentName: String
+        var config: VideoConfig
+    }
+    @ObservationIgnored private var lastStream: ShownStream?
+    /// "Reconnecting…" or "Resuming…" while the last frame is held on screen; `nil` otherwise.
+    private(set) var badge: String?
+    @ObservationIgnored private var reconnectPolicy = ReconnectPolicy()
+    /// When the working session was lost; `nil` while streaming or before the first stream.
+    @ObservationIgnored private var lostAt: ContinuousClock.Instant?
+    @ObservationIgnored private var reconnectTask: Task<Void, Never>?
+    /// The agent's features, from its hello ack (`"stopVideo"` decides how backgrounding works).
+    @ObservationIgnored private var agentFeatures: [String] = []
+    @ObservationIgnored private var isInForeground = true
+    /// Video was stopped for the background; the connection is being kept.
+    @ObservationIgnored private var pausedInBackground = false
+    @ObservationIgnored private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
+    @ObservationIgnored private var backgroundTimer: Task<Void, Never>?
+    /// How long the connection is kept in the background with video stopped (§8 piece 4).
+    private static let backgroundHold: Duration = .seconds(20)
+
+    // MARK: Network (M4-DESIGN §8, §11 Q3)
+
+    /// The kind of network this device is on, from `NWPathMonitor`.
+    private(set) var network = NetworkKind.Status()
+    @ObservationIgnored private var networkTask: Task<Void, Never>?
+
     var isActive: Bool {
         switch phase {
         case .connecting, .handshaking, .connected, .streaming: true
@@ -107,6 +137,23 @@ final class SessionModel {
         self.identity = identity
         self.fps = fps
         endpoint = host.endpoints.first
+        fellBackToH264 = false
+        lastVideoRequest = nil
+        lastStream = nil
+        reconnectPolicy = ReconnectPolicy()
+        lostAt = nil
+        phase = .connecting
+        sink.flush(removingImage: true)
+        startNetworkMonitor()
+        startSession()
+    }
+
+    /// Starts a session with the current host: the first one, or one that reconnects. The picture on screen
+    /// stays until the new session's first keyframe replaces it.
+    private func startSession() {
+        guard let host, let identity else { return }
+        reconnectTask?.cancel()
+        reconnectTask = nil
         roundTrip = nil
         stats = nil
         agentStats = nil
@@ -114,15 +161,15 @@ final class SessionModel {
         receivedBitrate = nil
         displayedFps = nil
         lastStatsSample = nil
-        fellBackToH264 = false
         decodeFailures = []
-        phase = .connecting
         inputStatus = nil
         cursor = nil
         videoFailed = nil
         inputEventsSent = 0
         inputStats = nil
-        sink.flush(removingImage: true)
+        agentFeatures = []
+        pausedInBackground = false
+        sink.flush()
 
         let device = UIDevice.current
         let codecs = SessionSettings.videoCodecs
@@ -131,24 +178,35 @@ final class SessionModel {
             appVersion: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0",
             capabilities: Capabilities(videoCodecs: codecs, maxVideoWidth: 3840, maxVideoHeight: 2160, maxFps: fps,
                                       features: [Capabilities.inputFeature, Capabilities.agentStatsFeature]))
-        // The Mac's native size isn't known yet: ask for the view's pixels (the session is full screen), long
-        // side first. Once the first `videoConfig` says what the display is, the box becomes the picture (§6).
-        if !viewport.viewSize.isUsable { viewport.viewSize = Self.screenBounds }
-        let (maxWidth, maxHeight) = VideoSizePolicy.box(
-            viewSize: viewport.viewSize, screenScale: Self.screenScale, zoom: 1, native: nil)
-        // An agent from before M4 ignores `codec` and sends H.264; the sink follows whatever arrives.
-        let request = StartVideo(codec: codecs[0], maxWidth: maxWidth, maxHeight: maxHeight, fps: fps)
+        let request: StartVideo
+        if var last = lastVideoRequest {
+            // Reconnecting: the same request, under today's ceiling.
+            last.maxBitrate = Self.maxBitrate(for: network)
+            request = last
+        } else {
+            // The Mac's native size isn't known yet: ask for the view's pixels (the session is full screen), long
+            // side first. Once the first `videoConfig` says what the display is, the box becomes the picture (§6).
+            if !viewport.viewSize.isUsable { viewport.viewSize = Self.screenBounds }
+            let (maxWidth, maxHeight) = VideoSizePolicy.box(
+                viewSize: viewport.viewSize, screenScale: Self.screenScale, zoom: 1, native: nil)
+            // An agent from before M4 ignores `codec` and sends H.264; the sink follows whatever arrives.
+            request = StartVideo(codec: fellBackToH264 ? VideoCodec.h264.rawValue : codecs[0], maxWidth: maxWidth,
+                                 maxHeight: maxHeight, fps: fps, maxBitrate: Self.maxBitrate(for: network))
+        }
         lastVideoRequest = request
         let session = ClientSession(
             transport: QUICTransport(tls: .client(identity: identity, pinning: host.fingerprint)),
             endpoints: host.endpoints,
             configuration: .init(hello: hello, video: request))
         self.session = session
+        let network = self.network
+        Task { await session.setNetwork(network.kind, constrained: network.constrained) }
 
         runTask = Task { [weak self] in
             let events = Task { @MainActor [weak self] in
                 for await event in session.events {
-                    self?.handle(event)
+                    guard let self, self.session === session else { continue }
+                    self.handle(event)
                 }
             }
             let display = Task { @MainActor [weak self] in
@@ -166,31 +224,74 @@ final class SessionModel {
             }
             let stats = Task { @MainActor [weak self] in
                 for await stats in session.stats {
-                    self?.noteStats(stats)
+                    guard let self, self.session === session else { continue }
+                    self.noteStats(stats)
                     let sent = session.inputSeq
                     if sent > 0 {
-                        let acked = self?.cursor?.ackSeq ?? 0
-                        self?.inputStats = (sent, sent >= acked ? sent - acked : 0)
+                        let acked = self.cursor?.ackSeq ?? 0
+                        self.inputStats = (sent, sent >= acked ? sent - acked : 0)
                     }
-                    let timeline = await session.timeline
-                    self?.timeline = timeline
+                    self.timeline = await session.timeline
                 }
             }
             let agentStats = Task { @MainActor [weak self] in
                 for await stats in session.agentStats {
-                    self?.agentStats = stats
+                    guard let self, self.session === session else { continue }
+                    self.agentStats = stats
                 }
             }
             let reason = await session.run()
             _ = await (events.value, display.value, stats.value, agentStats.value)
             guard let self, self.session === session else { return }
-            self.phase = .ended(Self.describe(reason))
             self.session = nil
-            switch reason {
-            case .notPaired, .agentIdentityMismatch, .peerSaidBye(Bye.revoked): self.onNeedsPairing(host.id)
-            default: break
+            self.sessionEnded(reason)
+        }
+    }
+
+    /// The session is over by itself (not by `disconnect`): reconnect, or say why it ended.
+    private func sessionEnded(_ reason: SessionEndReason) {
+        switch reason {
+        case .notPaired, .agentIdentityMismatch, .peerSaidBye(Bye.revoked): if let host { onNeedsPairing(host.id) }
+        default: break
+        }
+        // Only a session that was streaming is resumed by itself; a first connect that fails says so.
+        guard lastStream != nil else { return end(reason) }
+        let now = ContinuousClock.now
+        let lost = lostAt ?? now
+        lostAt = lost
+        guard isInForeground else {
+            // Lost in the background: try again on return, if asking again can help at all.
+            var probe = reconnectPolicy
+            endBackgroundTask()
+            if case .retry = probe.next(after: reason, elapsed: .zero) {
+                resumeOnForeground = true
+                pausedInBackground = false
+                badge = "Reconnecting…"
+            } else {
+                end(reason)
+            }
+            return
+        }
+        switch reconnectPolicy.next(after: reason, elapsed: now - lost) {
+        case .giveUp:
+            log.notice("reconnect: giving up after \(String(describing: reason), privacy: .public)")
+            end(reason)
+        case .retry(let delay):
+            log.notice("reconnect: \(String(describing: reason), privacy: .public), again in \(delay, privacy: .public)")
+            badge = "Reconnecting…"
+            reconnectTask = Task { [weak self] in
+                do { try await Task.sleep(for: delay) } catch { return }
+                guard let self, self.isInForeground else { return }
+                self.startSession()
             }
         }
+    }
+
+    private func end(_ reason: SessionEndReason) {
+        badge = nil
+        lostAt = nil
+        endBackgroundTask()
+        phase = .ended(Self.describe(reason))
     }
 
     /// True when the Mac accepts input. View-only otherwise (no Accessibility, control switched off, or an M1 agent).
@@ -234,6 +335,8 @@ final class SessionModel {
         let native = config.flatMap { config in
             config.nativeWidth.flatMap { width in config.nativeHeight.map { (width: width, height: $0) } }
         }
+        // An agent from before M4 ignores the ceiling: don't restart its stream for it.
+        if agentFeatures.contains(Capabilities.stopVideoFeature) { request.maxBitrate = Self.maxBitrate(for: network) }
         guard viewport.viewSize.isUsable else { return request }
         let box = VideoSizePolicy.box(viewSize: viewport.viewSize, screenScale: Self.screenScale, zoom: 1, native: native)
         request.maxWidth = box.maxWidth
@@ -273,29 +376,142 @@ final class SessionModel {
 
     func disconnect() {
         videoUpdateTask?.cancel()
+        reconnectTask?.cancel()
+        reconnectTask = nil
+        networkTask?.cancel()
+        networkTask = nil
+        badge = nil
+        lostAt = nil
+        resumeOnForeground = false
+        pausedInBackground = false
+        endBackgroundTask()
+        dropSession()
+        phase = .idle
+    }
+
+    /// Ends the current session without reporting it: its end handler sees it is no longer current.
+    private func dropSession() {
         guard let session else { return }
         session.sendInput(.releaseAll)
         self.session = nil
         runTask = nil
-        phase = .idle
         Task { await session.stop() }
     }
 
+    /// To the background: against an agent that can stop video, keep the connection (up to 20 s, inside a
+    /// background task) and stop the stream; otherwise disconnect, as M3 does, and reconnect on return.
     func didEnterBackground() {
-        resumeOnForeground = isActive
-        disconnect()
+        isInForeground = false
+        reconnectTask?.cancel()
+        reconnectTask = nil
+        if badge != nil, session == nil {
+            // Was waiting to reconnect: do it on return.
+            resumeOnForeground = true
+            return
+        }
+        guard let session, isActive else { return }
+        session.sendInput(.releaseAll)
+        if case .streaming = phase, agentFeatures.contains(Capabilities.stopVideoFeature) {
+            pausedInBackground = true
+            backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "Keep the Mac connected") { [weak self] in
+                // iOS wants the time back: let the connection go now.
+                MainActor.assumeIsolated { self?.backgroundHoldEnded() }
+            }
+            backgroundTimer = Task { [weak self] in
+                do { try await Task.sleep(for: Self.backgroundHold) } catch { return }
+                self?.backgroundHoldEnded()
+            }
+            badge = "Resuming…"
+            Task { await session.stopVideo() }
+        } else {
+            resumeOnForeground = true
+            dropSession()
+            if lastStream != nil { badge = "Reconnecting…" } else { phase = .idle }
+        }
+    }
+
+    /// The background hold is over (20 s, or iOS asked): close the connection and reconnect on return.
+    private func backgroundHoldEnded() {
+        guard !isInForeground else { return endBackgroundTask() }
+        if pausedInBackground {
+            pausedInBackground = false
+            resumeOnForeground = true
+            badge = "Reconnecting…"
+            dropSession()
+        }
+        endBackgroundTask()
+    }
+
+    private func endBackgroundTask() {
+        backgroundTimer?.cancel()
+        backgroundTimer = nil
+        guard backgroundTask != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(backgroundTask)
+        backgroundTask = .invalid
     }
 
     func didBecomeActive() {
+        isInForeground = true
+        endBackgroundTask()
+        if pausedInBackground, let session, let last = lastVideoRequest {
+            // Still connected with video stopped: one round trip to a picture.
+            pausedInBackground = false
+            let request = desiredVideoRequest(from: last, config: lastStream?.config)
+            lastVideoRequest = request
+            sink.flush()
+            Task { await session.requestVideo(request) }
+            return
+        }
         guard resumeOnForeground else { return }
         resumeOnForeground = false
-        reconnect()
+        if lastStream != nil {
+            // The reconnect window starts now, not when the connection died in the background.
+            reconnectPolicy = ReconnectPolicy()
+            lostAt = .now
+            badge = "Reconnecting…"
+        }
+        startSession()
     }
 
-    /// Connects again to the last host.
+    /// Connects again to the last host, from scratch (the Reconnect button).
     func reconnect() {
         guard let host, let identity else { return }
         connect(to: host, identity: identity, fps: fps)
+    }
+
+    /// The live stream, or the last one while reconnecting or resuming.
+    var shownStream: ShownStream? {
+        if case .streaming(let agentName, let config) = phase { return ShownStream(agentName: agentName, config: config) }
+        return badge != nil ? lastStream : nil
+    }
+
+    // MARK: Network
+
+    private func startNetworkMonitor() {
+        guard networkTask == nil else { return }
+        networkTask = Task { [weak self] in
+            for await status in NetworkKind.updates() {
+                guard let self else { return }
+                self.networkChanged(status)
+            }
+        }
+    }
+
+    private func networkChanged(_ status: NetworkKind.Status) {
+        guard status != network else { return }
+        log.notice("network \(status.kind ?? "none", privacy: .public)\(status.constrained ? " (Low Data Mode)" : "", privacy: .public)")
+        network = status
+        if let session { Task { await session.setNetwork(status.kind, constrained: status.constrained) } }
+        // The ceiling travels in `StartVideo.maxBitrate` too.
+        scheduleVideoUpdate()
+    }
+
+    /// The client's bitrate ceiling for `StartVideo.maxBitrate` (§11 Q3): Low Data Mode 1.5 Mbit/s, cellular the
+    /// setting (8 by default), otherwise none.
+    static func maxBitrate(for network: NetworkKind.Status) -> Int? {
+        if network.constrained { return SessionSettings.lowDataModeBitrate }
+        if network.kind == NetworkKind.cellular { return SessionSettings.cellularLimit.bitrate }
+        return nil
     }
 
     private func handle(_ event: ClientSession.Event) {
@@ -308,11 +524,17 @@ final class SessionModel {
             phase = .handshaking
         case .state(.ready(let ack)), .state(.startingVideo(let ack)):
             if case .handshaking = phase, let host { onConnected(host.id) }
+            agentFeatures = ack.capabilities.features
             phase = .connected(agentName: ack.agentName, version: ack.version)
             if let session { Task { self.endpoint = await session.connectedEndpoint ?? self.endpoint } }
         case .state(.streaming(let ack, let config)):
             phase = .streaming(agentName: ack.agentName, config)
+            agentFeatures = ack.capabilities.features
+            lastStream = ShownStream(agentName: ack.agentName, config: config)
             videoFailed = nil
+            badge = nil
+            lostAt = nil
+            reconnectPolicy.succeeded()
             viewport.videoSize = CGSize(width: config.width, height: config.height)
             // The first config says how large the Mac's display is: the box can become the picture.
             scheduleVideoUpdate()
@@ -325,8 +547,9 @@ final class SessionModel {
             cursor = report
         case .videoFailed(let failure):
             videoFailed = failure
-        case .state(.ended(let reason)):
-            phase = .ended(Self.describe(reason))
+            badge = nil
+        case .state(.ended):
+            break   // `sessionEnded` decides: reconnect, or say why
         case .state(.idle):
             break
         }

@@ -11,8 +11,8 @@ struct SessionView: View {
     @State private var showsTuning = false
 
     var body: some View {
-        if case .streaming(let agentName, let config) = model.phase {
-            streaming(agentName: agentName, config: config)
+        if let stream = model.shownStream {
+            streaming(agentName: stream.agentName, config: stream.config)
         } else {
             status
         }
@@ -23,7 +23,20 @@ struct SessionView: View {
         NavigationStack {
             RemoteScreenView(model: model, capturesKeyboard: !showsTuning)
                 .ignoresSafeArea()
-                .overlay(alignment: .top) { inputBanner }
+                .overlay(alignment: .top) {
+                    if let badge = model.badge {
+                        Label(badge, systemImage: "arrow.triangle.2.circlepath")
+                            .font(.footnote.bold())
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(.thinMaterial, in: .capsule)
+                            .padding(.top, 4)
+                            .allowsHitTesting(false)
+                            .symbolEffect(.rotate, options: .repeat(.continuous))
+                    } else {
+                        inputBanner
+                    }
+                }
                 .overlay(alignment: .bottomLeading) {
                     if !showsKeyboard, model.statsDisplay != .off {
                         StatsOverlay(values: statsValues(config: config), detailed: model.statsDisplay == .detailed)
@@ -90,7 +103,8 @@ struct SessionView: View {
         StatsOverlay.Values(
             config: config, stats: model.stats, agentStats: model.agentStats, roundTrip: model.roundTrip,
             receivedBitrate: model.receivedBitrate, displayedFps: model.displayedFps, inputStats: model.inputStats,
-            timeline: model.timeline, fellBackToH264: model.fellBackToH264)
+            timeline: model.timeline, network: model.network.kind, constrained: model.network.constrained,
+            fellBackToH264: model.fellBackToH264)
     }
 
     private var inputModeSymbol: String {
