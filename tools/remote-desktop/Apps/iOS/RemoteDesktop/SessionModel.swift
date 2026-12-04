@@ -332,6 +332,9 @@ final class SessionModel {
 
     /// Hands one event to the session. Never waits: touch handlers call this on the main actor.
     func send(_ event: InputEvent) {
+        #if DEBUG
+        if isDemo { return noteDemoInput(event) }
+        #endif
         guard let session else { return }
         session.sendInput(event)
         inputEventsSent += 1
@@ -373,7 +376,8 @@ final class SessionModel {
     }
 
     private func updateVideoRequest() {
-        guard let session, let last = lastVideoRequest, case .streaming(_, let config) = phase else { return }
+        guard session != nil || isDemoSession, let last = lastVideoRequest, case .streaming(_, let config) = phase
+        else { return }
         let desired = desiredVideoRequest(from: last, config: config)
         guard desired != last else { return }
         lastVideoRequest = desired
@@ -386,7 +390,8 @@ final class SessionModel {
             return
         }
         log.notice("video box \(desired.maxWidth, privacy: .public)×\(desired.maxHeight, privacy: .public)")
-        Task { await session.requestVideo(desired) }
+        // The demo session only logs the box.
+        if let session { Task { await session.requestVideo(desired) } }
     }
 
     /// What the agent makes of a box: its display's pixels scaled to fit, even sizes (as `ScreenVideoSource.fit`).
@@ -403,6 +408,9 @@ final class SessionModel {
     }
 
     func disconnect() {
+        #if DEBUG
+        endDemo()
+        #endif
         videoUpdateTask?.cancel()
         followTicker.isRunning = false
         reconnectTask?.cancel()
@@ -557,7 +565,7 @@ final class SessionModel {
 
     /// Where the Mac's pointer is in view points, predicted; `nil` before the first report.
     var pointerViewPoint: CGPoint? {
-        guard let cursor = session?.cursor else { return nil }
+        guard let cursor = currentCursor else { return nil }
         let rect = viewport.pictureRect
         guard rect.width > 0 else { return nil }
         return CGPoint(x: rect.minX + CGFloat(cursor.x) * rect.width, y: rect.minY + CGFloat(cursor.y) * rect.height)
@@ -571,7 +579,7 @@ final class SessionModel {
     }
 
     private func followCursor() {
-        guard let cursor = session?.cursor, cursor.visible else { return }
+        guard let cursor = currentCursor, cursor.visible else { return }
         var controller = viewportController
         controller.follow(x: cursor.x, y: cursor.y)
         setViewport(controller)
@@ -582,16 +590,31 @@ final class SessionModel {
     /// The pointer to draw this frame: only while the stream leaves it out, it is on the streamed display, and
     /// its position is known. Read once per display frame by `CursorLayerView`.
     var pointerDrawing: PointerDrawing? {
-        guard let session, session.isCursorLocal, let cursor = session.cursor, cursor.visible,
-            case .streaming(_, let config) = phase
+        guard isCursorLocal, let cursor = currentCursor, cursor.visible, case .streaming(_, let config) = phase
         else { return nil }
         let rect = viewport.pictureRect
         guard rect.width > 0 else { return nil }
         // Without the display's point size, take the picture's pixels as 2× points (every Retina Mac).
         let points = CGFloat(config.displayWidthPoints ?? max(config.width / 2, 1))
         return PointerDrawing(
-            cursor: cursor, shape: cursor.shapeID == 0 ? nil : session.cursorShape(cursor.shapeID),
+            cursor: cursor, shape: cursor.shapeID == 0 ? nil : session?.cursorShape(cursor.shapeID),
             pictureRect: rect, pictureScale: rect.width / points)
+    }
+
+    /// The pointer's predicted position: the session's, or the demo session's own.
+    private var currentCursor: ClientSession.CursorState? {
+        #if DEBUG
+        if isDemo { return demoCursor }
+        #endif
+        return session?.cursor
+    }
+
+    /// The stream leaves the pointer out, so it is drawn here.
+    private var isCursorLocal: Bool {
+        #if DEBUG
+        if isDemo { return true }
+        #endif
+        return session?.isCursorLocal ?? false
     }
 
     /// The live stream, or the last one while reconnecting or resuming.
@@ -599,6 +622,141 @@ final class SessionModel {
         if case .streaming(let agentName, let config) = phase { return ShownStream(agentName: agentName, config: config) }
         return badge != nil ? lastStream : nil
     }
+
+
+    // MARK: Demo session (DEBUG, M5-DESIGN §4)
+
+    private var isDemoSession: Bool {
+        #if DEBUG
+        isDemo
+        #else
+        false
+        #endif
+    }
+
+    #if DEBUG
+    /// Launched with `-rd.demoSession YES`: the session screen opens on a still picture, so the layout can be
+    /// checked in the simulator without a Mac.
+    static var launchesDemoSession: Bool { UserDefaults.standard.bool(forKey: "rd.demoSession") }
+
+    /// Streaming with no connection: a still 3024 × 1964 test picture, input accepted and counted, not sent.
+    @ObservationIgnored private(set) var isDemo = false
+    @ObservationIgnored private var demoCursor: ClientSession.CursorState?
+    @ObservationIgnored private var demoStatsTask: Task<Void, Never>?
+
+    func startDemo() {
+        disconnect()
+        isDemo = true
+        let config = VideoConfig(codec: VideoCodec.hevc.rawValue, width: 3024, height: 1964, fps: 60, bitrate: 0,
+                                 displayID: 1, displayWidthPoints: 1512, displayHeightPoints: 982,
+                                 nativeWidth: 3024, nativeHeight: 1964, cursor: StartVideo.cursorLocal)
+        lastVideoRequest = StartVideo(codec: config.codec, maxWidth: 3840, maxHeight: 2160, fps: 60,
+                                      cursor: StartVideo.cursorLocal)
+        inputStatus = InputStatus(enabled: true)
+        demoCursor = ClientSession.CursorState(x: 0.5, y: 0.5, visible: true, shapeID: 0)
+        inputEventsSent = 0
+        inputStats = (0, 0)
+        viewportController.reset()
+        viewportController.setSizes(video: CGSize(width: config.width, height: config.height),
+                                    view: viewport.viewSize)
+        sink.flush(removingImage: true)
+        displayLayer.contents = Self.demoPicture(width: config.width, height: config.height)
+        lastStream = ShownStream(agentName: "Demo Mac", config: config)
+        phase = .streaming(agentName: "Demo Mac", config)
+        updateFollowing()
+        demoStatsTask = Task { [weak self] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .seconds(1)) } catch { return }
+                guard let self else { return }
+                let sent = UInt32(clamping: self.inputEventsSent)
+                if self.inputStats?.sent != sent { self.inputStats = (sent, 0) }
+            }
+        }
+        log.notice("demo session started")
+    }
+
+    private func endDemo() {
+        guard isDemo else { return }
+        isDemo = false
+        demoStatsTask?.cancel()
+        demoStatsTask = nil
+        demoCursor = nil
+        inputStatus = nil
+        lastStream = nil
+        displayLayer.contents = nil
+    }
+
+    /// Counts the event and moves the demo pointer as the Mac would; keys and buttons go to the log.
+    private func noteDemoInput(_ event: InputEvent) {
+        inputEventsSent += 1
+        guard case .streaming(_, let config) = phase, var cursor = demoCursor else { return }
+        switch event {
+        case .moveRelative(let dx, let dy):
+            let width = Double(config.displayWidthPoints ?? config.width / 2)
+            let height = Double(config.displayHeightPoints ?? config.height / 2)
+            cursor.x = min(max(cursor.x + Double(dx) / width, 0), 1)
+            cursor.y = min(max(cursor.y + Double(dy) / height, 0), 1)
+            demoCursor = cursor
+        case .moveAbsolute(_, let x, let y):
+            cursor.x = Double(x) / 65535
+            cursor.y = Double(y) / 65535
+            demoCursor = cursor
+        case .key, .button, .text, .releaseAll:
+            log.notice("demo input \(String(describing: event), privacy: .public)")
+        case .scroll:
+            break
+        }
+    }
+
+    /// A test picture the size of the Mac's display: a grid, the menu-bar strip, and marked corners and centre.
+    private static func demoPicture(width: Int, height: Int) -> CGImage? {
+        let size = CGSize(width: width, height: height)
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = true
+        let image = UIGraphicsImageRenderer(size: size, format: format).image { context in
+            let cg = context.cgContext
+            let colors = [UIColor.systemIndigo.cgColor, UIColor.systemTeal.cgColor] as CFArray
+            if let gradient = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: colors, locations: [0, 1]) {
+                cg.drawLinearGradient(gradient, start: .zero, end: CGPoint(x: size.width, y: size.height), options: [])
+            }
+            UIColor.white.withAlphaComponent(0.25).setStroke()
+            let grid = UIBezierPath()
+            for x in stride(from: 0, through: size.width, by: 108) {
+                grid.move(to: CGPoint(x: x, y: 0))
+                grid.addLine(to: CGPoint(x: x, y: size.height))
+            }
+            for y in stride(from: 0, through: size.height, by: 108) {
+                grid.move(to: CGPoint(x: 0, y: y))
+                grid.addLine(to: CGPoint(x: size.width, y: y))
+            }
+            grid.lineWidth = 2
+            grid.stroke()
+            // The menu bar, as tall as a notched MacBook's (37 pt at 2×).
+            UIColor.black.withAlphaComponent(0.6).setFill()
+            UIRectFill(CGRect(x: 0, y: 0, width: size.width, height: 74))
+            let attributes: [NSAttributedString.Key: Any] = [
+                .font: UIFont.systemFont(ofSize: 40, weight: .semibold), .foregroundColor: UIColor.white,
+            ]
+            NSString(string: "  Demo Mac    File    Edit    View    Window    Help").draw(
+                at: CGPoint(x: 24, y: 12), withAttributes: attributes)
+            let title: [NSAttributedString.Key: Any] = [
+                .font: UIFont.systemFont(ofSize: 160, weight: .bold), .foregroundColor: UIColor.white,
+            ]
+            let text = NSString(string: "\(width) × \(height)")
+            let textSize = text.size(withAttributes: title)
+            text.draw(at: CGPoint(x: (size.width - textSize.width) / 2, y: (size.height - textSize.height) / 2),
+                      withAttributes: title)
+            UIColor.systemOrange.setFill()
+            let mark: CGFloat = 120
+            for corner in [CGPoint(x: 0, y: 74), CGPoint(x: size.width - mark, y: 74),
+                           CGPoint(x: 0, y: size.height - mark), CGPoint(x: size.width - mark, y: size.height - mark)] {
+                UIRectFill(CGRect(origin: corner, size: CGSize(width: mark, height: mark)))
+            }
+        }
+        return image.cgImage
+    }
+    #endif
 
     // MARK: Network
 
