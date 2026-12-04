@@ -21,7 +21,8 @@ final class PhonePasteboard: LocalClipboard {
     /// Programmatic read (the automatic send). Asks iOS for the contents: shows the *Allow Paste* alert unless
     /// the owner chose *Allow* for this app.
     func read(limits: ClipboardLimits) async -> ClipboardRead {
-        await MainActor.run { Self.readTask(providers: UIPasteboard.general.itemProviders, limits: limits) }.value
+        let loaded = await MainActor.run { Self.loadTask(providers: UIPasteboard.general.itemProviders) }.value
+        return loaded.fitted(to: limits)
     }
 
     func write(_ content: ClipboardContent) async -> Int? {
@@ -48,9 +49,28 @@ final class PhonePasteboard: LocalClipboard {
         UIPasteboard.general.hasStrings || UIPasteboard.general.hasImages
     }
 
-    /// The content of the first item `providers` offers (one item per copy), with nothing over `limits`.
-    /// Starts every load at once on the main actor, where the providers live; the task only gathers bytes.
-    @MainActor static func readTask(providers: [NSItemProvider], limits: ClipboardLimits) -> Task<ClipboardRead, Never> {
+    /// What a read found, before the limits.
+    enum Loaded: Sendable {
+        case content(ClipboardContent)
+        case empty
+        /// Types were listed but iOS gave no bytes.
+        case denied
+
+        func fitted(to limits: ClipboardLimits) -> ClipboardRead {
+            switch self {
+            case .empty: return .empty
+            case .denied: return .denied
+            case .content(let content):
+                let fitted = limits.fit(content)
+                guard let kept = fitted.content else { return .skipped(.tooLarge) }
+                return .content(kept, dropped: fitted.dropped)
+            }
+        }
+    }
+
+    /// The content of the first item `providers` offers (one item per copy). Starts every load at once on the
+    /// main actor, where the providers live; the task only gathers the bytes.
+    @MainActor static func loadTask(providers: [NSItemProvider]) -> Task<Loaded, Never> {
         guard let provider = providers.first else { return Task { .empty } }
         let identifiers = provider.registeredTypeIdentifiers
         func has(_ type: UTType) -> Bool { identifiers.contains { UTType($0)?.conforms(to: type) ?? false } }
@@ -78,10 +98,7 @@ final class PhonePasteboard: LocalClipboard {
                 text: textData.flatMap { String(data: $0, encoding: .utf8) }.map { $0.replacingOccurrences(of: "\0", with: "") },
                 rtf: rtfData,
                 image: imageData.map { ClipboardContent.Representation(type: imageType?.0 ?? .png, data: $0) })
-            guard !content.isEmpty else { return .empty }
-            let fitted = limits.fit(content)
-            guard let kept = fitted.content else { return .skipped(.tooLarge) }
-            return .content(kept, dropped: fitted.dropped)
+            return content.isEmpty ? .empty : .content(content)
         }
     }
 

@@ -73,7 +73,9 @@ struct SessionView: View {
                                       set: { model.trackpadConfiguration.naturalScrolling = $0 }),
             statsDisplay: Binding(get: { model.statsDisplay }, set: { model.statsDisplay = $0 }),
             showsKeyboard: deckLayout.showsKeyboard, toggleKeyboard: toggleKeyboard,
-            canControl: model.canControl, send: model.send, showTuning: { showsTuning = true })
+            canControl: model.canControl, send: model.send, showTuning: { showsTuning = true },
+            // Changes once a session: the button reads the clipboard's fast state in its own view.
+            clipboard: model.clipboard.isAvailable ? model.clipboard : nil)
     }
 
     /// One item each, so the bar can drop the least needed first where it is short (M5-DESIGN §3.4).
@@ -89,6 +91,11 @@ struct SessionView: View {
         ToolbarItem(placement: .primaryAction) { controls.keyboardButton }
             .visibilityPriority(.high)
         ToolbarItem(placement: .primaryAction) { controls.shortcutsMenu }
+        if controls.clipboard != nil {
+            // The sixth item: where five fill the bar (the Duo's outer display) it goes to the overflow.
+            ToolbarItem(placement: .primaryAction) { controls.clipboardButton }
+                .visibilityPriority(.low)
+        }
         #if DEBUG
         ToolbarItem(placement: .primaryAction) { controls.tuningButton }
             .visibilityPriority(.low)

@@ -168,6 +168,7 @@ final class SessionModel {
         viewportController.reset()
         sink.flush(removingImage: true)
         startNetworkMonitor()
+        clipboard.baseline()
         startSession()
     }
 
@@ -510,6 +511,7 @@ final class SessionModel {
     func didBecomeActive() {
         isInForeground = true
         endBackgroundTask()
+        clipboard.refresh()
         if pausedInBackground, let session, let last = lastVideoRequest {
             // Still connected with video stopped: one round trip to a picture.
             pausedInBackground = false
@@ -703,6 +705,7 @@ final class SessionModel {
         displayLayer.contents = Self.demoPicture(width: config.width, height: config.height)
         lastStream = ShownStream(agentName: "Demo Mac", config: config)
         phase = .streaming(agentName: "Demo Mac", config)
+        clipboard.startDemo()
         updateFollowing()
         demoStatsTask = Task { [weak self] in
             while !Task.isCancelled {

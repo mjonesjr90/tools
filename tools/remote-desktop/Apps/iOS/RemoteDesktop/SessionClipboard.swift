@@ -25,6 +25,11 @@ final class SessionClipboard {
     /// The Mac's side (`clipboardStatus`): `nil` before it says.
     private(set) var agentStatus: ClipboardStatus?
     private(set) var note: Note?
+    /// This device has a clipboard the Mac has not had from us: the count moved since the last one sent or
+    /// received, and there is text or an image. Known without reading anything (§2.1), so it never prompts.
+    private(set) var hasNewLocal = false
+    /// A send or a request is on its way.
+    private(set) var isBusy = false
 
     /// This device's pasteboard, as the session writes it.
     @ObservationIgnored let pasteboard = PhonePasteboard()
@@ -32,6 +37,38 @@ final class SessionClipboard {
     /// What may travel now, either way (Q4).
     @ObservationIgnored private(set) var limits = ClipboardLimits()
     @ObservationIgnored private let log = Logger(subsystem: "com.malcomjones.remotedesktop", category: "clipboard")
+    /// The pasteboard's change count when it was last sent, received, or taken as the baseline at connect.
+    @ObservationIgnored private var lastHandledCount: Int?
+    /// What the last send left out for its size, added to the next "Sent" line.
+    @ObservationIgnored private var droppedNote: String?
+    @ObservationIgnored private var changeTask: Task<Void, Never>?
+    #if DEBUG
+    /// The demo session: the panel works, sends are counted, nothing leaves the device.
+    @ObservationIgnored private var isDemo = false
+    @ObservationIgnored private(set) var demoSends = 0
+    #endif
+
+    init() {
+        // Copies made in this app while it is in front; other apps' copies are seen on return (`refresh`).
+        changeTask = Task { [weak self] in
+            for await _ in NotificationCenter.default.notifications(named: UIPasteboard.changedNotification) {
+                self?.refresh()
+            }
+        }
+    }
+
+    /// Connecting to a Mac: what is on the clipboard now is not new (Q2: nothing travels at connect).
+    func baseline() {
+        lastHandledCount = UIPasteboard.general.changeCount
+        refresh()
+    }
+
+    /// Updates the dot. Cheap: a count and two flags.
+    func refresh() {
+        let count = UIPasteboard.general.changeCount
+        let isNew = count != lastHandledCount && PhonePasteboard.hasContent
+        if hasNewLocal != isNew { hasNewLocal = isNew }
+    }
 
     /// The policy for a session starting on `network`, from the settings.
     func policy(for network: NetworkKind.Status) -> ClipboardPolicy {
@@ -61,6 +98,11 @@ final class SessionClipboard {
     /// The session is over for good (Disconnect, or a new host).
     func reset() {
         session = nil
+        #if DEBUG
+        isDemo = false
+        #endif
+        droppedNote = nil
+        isBusy = false
         if isAvailable { isAvailable = false }
         if agentStatus != nil { agentStatus = nil }
         note = nil
@@ -73,10 +115,14 @@ final class SessionClipboard {
         case .received(let summary):
             log.notice("clipboard received \(summary.description, privacy: .public)")
             note = Note(text: "From the Mac: \(summary)", systemImage: "arrow.down.doc")
+            if let written = pasteboard.lastWrittenChangeCount { lastHandledCount = written }
+            refresh()
         case .sent(let summary, let result):
             log.notice("clipboard sent \(summary.description, privacy: .public) \(result.rawValue, privacy: .public)")
             switch result {
-            case .applied, .unchanged: note = Note(text: "Sent: \(summary)", systemImage: "arrow.up.doc")
+            case .applied, .unchanged:
+                note = Note(text: "Sent: \(summary)" + (droppedNote.map { "; \($0)" } ?? ""), systemImage: "arrow.up.doc")
+                droppedNote = nil
             case .superseded: break
             case .tooLarge: note = Note(text: "Too large for the Mac (\(summary))", systemImage: "exclamationmark.triangle")
             case .refused: note = Note(text: "The Mac isn't taking clipboards", systemImage: "hand.raised")
@@ -93,6 +139,88 @@ final class SessionClipboard {
             }
         }
     }
+
+    // MARK: Sending and asking
+
+    /// The Paste button's tap: what the system handed over goes to the Mac, even if it holds it already.
+    func sendPasted(_ providers: [NSItemProvider]) {
+        let count = UIPasteboard.general.changeCount
+        let load = PhonePasteboard.loadTask(providers: providers)
+        isBusy = true
+        Task {
+            await send(load.value, changeCount: count, force: true)
+            isBusy = false
+        }
+    }
+
+    /// Fits what was read to the limits and sends it; the status line says how it went.
+    private func send(_ loaded: PhonePasteboard.Loaded, changeCount: Int, force: Bool) async {
+        let full: ClipboardContent
+        switch loaded {
+        case .empty:
+            note = Note(text: "Nothing to send: the clipboard has no text or image", systemImage: "clipboard")
+            return
+        case .denied:
+            note = Note(text: "iOS didn't allow reading the clipboard", systemImage: "hand.raised")
+            return
+        case .content(let content):
+            full = content
+        }
+        let fitted = limits.fit(full)
+        let tooLarge = fitted.dropped.map { type in
+            let bytes = full.representations.first { $0.type == type }?.data.count ?? 0
+            let name = type.isImage ? "Image" : type == .rtf ? "Formatting" : "Text"
+            return "\(name) too large (\(bytes.formatted(.byteCount(style: .file))))"
+        }
+        guard let content = fitted.content else {
+            note = Note(text: tooLarge.joined(separator: ", "), systemImage: "exclamationmark.triangle")
+            return
+        }
+        droppedNote = tooLarge.isEmpty ? nil : tooLarge.joined(separator: ", ").lowercased()
+        #if DEBUG
+        if isDemo {
+            demoSends += 1
+            log.notice("demo clipboard \(content.summary.description, privacy: .public), not sent")
+            note = Note(text: "Demo: counted, not sent (\(content.summary))", systemImage: "arrow.up.doc")
+            droppedNote = nil
+            lastHandledCount = changeCount
+            refresh()
+            return
+        }
+        #endif
+        guard let session else { return }
+        let result = await session.sendClipboard(content, changeCount: changeCount, limits: limits, force: force)
+        if result == .applied || result == .unchanged {
+            lastHandledCount = changeCount
+            refresh()
+        }
+    }
+
+    /// *Get Mac Clipboard*: the Mac's clipboard as it is now arrives like any copy.
+    func requestMacClipboard() {
+        #if DEBUG
+        if isDemo {
+            note = Note(text: "Demo: there is no Mac clipboard", systemImage: "clipboard")
+            return
+        }
+        #endif
+        guard let session else { return }
+        let limits = limits
+        note = Note(text: "Asking the Mac…", systemImage: "arrow.down.doc")
+        Task { await session.requestClipboard(limits: limits) }
+    }
+
+    #if DEBUG
+    /// The demo session (`-rd.demoSession YES`): the panel shows and its sends are counted.
+    func startDemo() {
+        reset()
+        isDemo = true
+        isAvailable = true
+        agentStatus = ClipboardStatus()
+        demoSends = 0
+        baseline()
+    }
+    #endif
 
     /// Why the Mac can't share its clipboard right now, or `nil` if it can.
     var agentProblem: String? {
