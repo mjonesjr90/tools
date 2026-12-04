@@ -120,6 +120,8 @@ private struct DirectTouchSurface: UIViewRepresentable {
                         feedback = UIImpactFeedbackGenerator(style: .medium, view: view)
                     }
                     feedback?.impactOccurred()
+                case .pinch, .pinchEnded:
+                    break   // M4 step 17 zooms the view; pinch is off until then
                 }
             }
         }

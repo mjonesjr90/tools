@@ -990,3 +990,12 @@ archive changes; they are not part of these steps.
   also sets `StartVideo.maxBitrate`.
 - `stopVideo`, `agentStats` and the agent's ceilings were already in (steps 1 and 5). `AgentSession` still
   answers `stopVideo` with a plain `VideoSource.stop()`; warm capture (step 10) needs nothing else from it.
+
+**Steps 8 and 12 (Mac app), and the iOS compile fix.**
+- Step 8: each session polls `TailscaleCLI.path(of:)` every 5 s and feeds `setPath`. The agent remembers `session.videoRate.bitrate` at session end, in memory, keyed by device fingerprint and the device's last path kind. It passes that back as `.adaptive(startBitrate:)`. A forced relay wasn't tried.
+- Step 12: `SystemCursorShapeSource` reads `+[NSCursor currentSystemCursor]` by selector (the Swift name is deprecated; the app builds without warnings). A main-thread timer samples at 30 Hz only while the session asks and stops after 2 s idle. PNGs are cached so the same cursor gives the same bytes.
+  - Checked with `-rd.cursorSelfTest YES` while the screen was locked: a 56×80 @2x arrow, hot spot 10,10, a 1591 B PNG that stays the same across samples.
+  - Whether it follows other apps' cursors (I-beam, resize) waits for an unlocked screen or the device.
+  - Deviation: the loopback viewer doesn't draw the predicted pointer (the loopback agent has no input sink, so `"cursor"` isn't advertised there). The iOS step 18 is where it gets drawn.
+- iOS: `DirectTouchView` and `RemoteTrackpadView` ignore `.pinch`/`.pinchEnded` until step 17.
+- Not new: building the iOS app shows iOS 27 deprecation warnings in `RDMedia/VideoDisplaySink.swift` (`AVSampleBufferDisplayLayer.status`, `enqueue`, `flush`). `swift build` targets macOS and doesn't show them.

@@ -37,6 +37,10 @@ actor AgentController {
     /// One capture for all sessions, so a reconnect within 20 s finds it warm (M4 step 10).
     private let screenSource = ScreenVideoSource()
     private var wakeRelease: Task<Void, Never>?
+    private let cursorShapes = SystemCursorShapeSource()
+    /// Step 8: the last good bitrate per device and path, and each device's last path, in memory only.
+    private var goodBitrates: [String: Int] = [:]
+    private var lastPaths: [CertificateFingerprint: AgentStats.Path] = [:]
     /// The two halves of the menu's stats line: the agent's view of the link, and the viewer's latency.
     private var linkStats: String?
     private var viewerStats: String?
@@ -277,9 +281,10 @@ actor AgentController {
         let busy = session != nil
         let session = AgentSession(
             connection: connection,
-            configuration: Self.sessionConfiguration(),
+            configuration: Self.sessionConfiguration(startBitrate: goodBitrates[Self.rateKey(device, lastPaths[device.fingerprint])]),
             source: busy ? nil : screenSource,
             inputSink: busy ? nil : inputSink,
+            cursorShapes: busy ? nil : cursorShapes,
             isBusy: { busy })
         if !busy {
             self.session = session
@@ -308,9 +313,17 @@ actor AgentController {
                 await self.show(stats)
             }
         }
+        let paths = Task {
+            guard !busy, let address = connection.remoteAddress else { return }
+            await self.followPath(of: address, device: device, session: session)
+        }
         let reason = await session.run()
         await events.value
         rates.cancel()
+        paths.cancel()
+        if !busy, let rate = await session.videoRate {
+            goodBitrates[Self.rateKey(device, lastPaths[device.fingerprint])] = rate.bitrate
+        }
         if !busy, self.session === session {
             let seconds = Int(Date.now.timeIntervalSince(sessionStarted ?? .now))
             await connectionLog.record(.sessionEnded(device: device.name, reason: String(describing: reason),
@@ -381,18 +394,35 @@ actor AgentController {
 
     /// Adaptive rate control and the codecs this Mac can encode. `-rd.rateControl fixed` turns rate
     /// control off (the M3 behaviour), for comparing on a device.
-    static func sessionConfiguration() -> AgentSession.Configuration {
+    static func sessionConfiguration(startBitrate: Int? = nil) -> AgentSession.Configuration {
         var configuration = AgentSession.Configuration(
             agentName: macName,
             capabilities: Capabilities(videoCodecs: encodableCodecs, maxVideoWidth: 3840, maxVideoHeight: 2160))
         configuration.rateControl = UserDefaults.standard.string(forKey: "rd.rateControl") == "fixed"
-            ? .fixed : .adaptive()
+            ? .fixed : .adaptive(startBitrate: startBitrate)
         return configuration
     }
 
     /// Most preferred first (owner decision M4 Q4: HEVC when both sides can).
     static let encodableCodecs: [String] =
         (VideoEncoder.isSupported(.hevc) ? [VideoCodec.hevc.rawValue] : []) + [VideoCodec.h264.rawValue]
+
+    /// Step 8: tells the session whether the viewer comes direct or through a DERP relay (a relay lowers the
+    /// ceiling), every 5 s. The first answer can say relay while Tailscale is still finding the direct path.
+    private func followPath(of address: String, device: PairedDevice, session: AgentSession) async {
+        while !Task.isCancelled {
+            if let path = await tailscale.path(of: address) {
+                let kind: AgentStats.Path = path.isDirect ? .direct : .relay
+                lastPaths[device.fingerprint] = kind
+                await session.setPath(kind, relayRegion: path.relayRegion)
+            }
+            try? await Task.sleep(for: .seconds(5))
+        }
+    }
+
+    private static func rateKey(_ device: PairedDevice, _ path: AgentStats.Path?) -> String {
+        "\(device.fingerprint)|\(path?.rawValue ?? "unknown")"
+    }
 
     private static func codecName(_ codec: String) -> String { codec == "hevc" ? "HEVC" : "H.264" }
 
