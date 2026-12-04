@@ -11,9 +11,10 @@ import SwiftUI
 /// laptop's would. The keyboard and trackpad views stay standalone; this is the one place that knows the model.
 struct InputDeckView: View {
     let model: SessionModel
-    /// The Keyboard button. Layered: show the keyboard. Beside the screen: swap what the size gives by itself.
-    /// Cleared when the deck moves between layered and beside the screen.
-    @Binding var keyboardToggled: Bool
+    /// The Keyboard button, as the `isLayered` value of the pose it was pressed in (nil: not pressed). Layered:
+    /// show the keyboard. Beside the screen: swap what the size gives by itself. A toggle from the other pose
+    /// counts as off, so a fold clears it in the same layout pass (no second pass that the toolbar could miss).
+    var keyboardToggle: Bool?
     /// The layout drawn, and whether it is the laptop pose (the screen then hides the bars and shows its row).
     var onLayout: (DeckLayout, _ isLaptop: Bool) -> Void = { _, _ in }
 
@@ -24,7 +25,7 @@ struct InputDeckView: View {
     var body: some View {
         GeometryReader { proxy in
             let report = Report(
-                layout: DeckLayout.resolve(size: proxy.size, isLayered: isLayered, keyboardToggled: keyboardToggled),
+                layout: DeckLayout.resolve(size: proxy.size, isLayered: isLayered, keyboardToggled: keyboardToggle == isLayered),
                 isLaptop: DeckLayout.isLaptop(size: proxy.size, isLayered: isLayered))
             DeckContent(model: model, layout: report.layout, bottomInset: proxy.safeAreaInsets.bottom)
                 .onChange(of: report, initial: true) { old, new in
@@ -38,7 +39,6 @@ struct InputDeckView: View {
             // Layered, the deck draws nothing outside the keyboard, so touches there reach the screen.
             if !isLayered { Color(uiColor: .systemGray6).ignoresSafeArea() }
         }
-        .onChange(of: isLayered) { keyboardToggled = false }
         .onDisappear { model.setDeckHasTrackpad(false) }
     }
 
@@ -140,15 +140,11 @@ private struct DeckPreview: View {
     let isLayered: Bool
     var keyboardToggled = false
     @State private var model = SessionModel()
-    @State private var toggled = false
 
     var body: some View {
-        InputDeckView(model: model, keyboardToggled: $toggled)
+        InputDeckView(model: model, keyboardToggle: keyboardToggled ? isLayered : nil)
             .environment(\.overlayArrangementZIndex, isLayered ? 1 : 0)
-            .onAppear {
-                toggled = keyboardToggled
-                model.startDemo()
-            }
+            .onAppear { model.startDemo() }
     }
 }
 

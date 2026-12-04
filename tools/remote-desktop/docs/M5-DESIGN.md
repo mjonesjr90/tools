@@ -494,3 +494,15 @@ run in a simulator by the app engineer: every layout check of §4 is open.
 - **Deck**: opaque `systemGray6` beside the screen; the layered keyboard's material is drawn down into the home
   indicator band explicitly. `DeckLayout.kind` / `hasTrackpad` / `showsKeyboard` are app-side extensions.
   `RemoteTrackpadView` and `ShortcutsMenu` needed no change.
+
+**Simulator walk (iPhone Duo, iOS 27.2), after steps 4–8.**
+
+- Fixed: the screen pane's `GeometryReader` ignored the safe area and so read zero insets; the picture ran under
+  the vertical bar. An outer reader that respects the safe area now supplies the insets.
+- Fixed: after a fold the Keyboard icon could show the state from before the fold, because the toggle was cleared
+  in a second layout pass. The toggle now records the pose it was pressed in (`keyboardToggle: Bool?`, the deck's
+  `isLayered`), and a toggle from the other pose counts as off.
+- Seen in all six poses: panes on the right sides, black fold, toolbar on the right axis, picture clear of the bars,
+  laptop control row with the Keyboard button swapping the deck to a full trackpad, the deck trackpad moving the
+  pointer. One `video box` line per pose change, all equal to the §3.1 table. Three-finger swipes are not
+  testable in the simulator (two touches at most); they wait for the device.

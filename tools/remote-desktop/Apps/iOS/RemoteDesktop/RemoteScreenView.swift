@@ -26,38 +26,47 @@ struct RemoteScreenView: View {
     @Environment(\.displayScale) private var displayScale
 
     var body: some View {
-        GeometryReader { proxy in
-            let placement = placement(in: proxy)
-            ZStack(alignment: .topLeading) {
-                KeyCaptureView(isEnabled: model.canControl && capturesKeyboard, onInput: model.send)
-                ScreenPicture(model: model)
-                    .frame(width: placement.content.width, height: placement.content.height)
-                    .offset(x: placement.content.minX, y: placement.content.minY)
-                if model.inputMode == .trackpad {
-                    RemoteTrackpadView(configuration: model.inputConfiguration, isEnabled: model.canControl,
-                                       onInput: model.send, onPinch: { model.pinch($0, anchor: .pointer) })
-                }
-                ScreenOverlays(model: model, config: config, hidesStats: hidesStats)
-                    .frame(width: placement.overlays.width, height: placement.overlays.height)
-                    .offset(x: placement.overlays.minX, y: placement.overlays.minY)
-                    .allowsHitTesting(false)
-                if let controlRow, let row = placement.controlRow {
-                    SessionControlRow(controls: controlRow)
-                        .environment(\.layoutDirection, layoutDirection)
-                        .frame(width: row.width, height: row.height)
-                        .offset(x: row.minX, y: row.minY)
-                }
+        // The outer reader respects the safe area only to learn its insets: a reader that ignores the safe area
+        // reports zero insets.
+        GeometryReader { outer in
+            let safe = outer.safeAreaInsets
+            GeometryReader { proxy in
+                pane(proxy: proxy, safe: safe)
             }
-            // Pane coordinates are physical: the Mac's screen is never mirrored.
-            .environment(\.layoutDirection, .leftToRight)
-            .onChange(of: placement.content.size, initial: true) { _, size in
-                model.setViewSize(size, scale: displayScale)
+            .ignoresSafeArea()
+        }
+    }
+
+    private func pane(proxy: GeometryProxy, safe: EdgeInsets) -> some View {
+        let placement = placement(in: proxy, safe: safe)
+        return ZStack(alignment: .topLeading) {
+            KeyCaptureView(isEnabled: model.canControl && capturesKeyboard, onInput: model.send)
+            ScreenPicture(model: model)
+                .frame(width: placement.content.width, height: placement.content.height)
+                .offset(x: placement.content.minX, y: placement.content.minY)
+            if model.inputMode == .trackpad {
+                RemoteTrackpadView(configuration: model.inputConfiguration, isEnabled: model.canControl,
+                                   onInput: model.send, onPinch: { model.pinch($0, anchor: .pointer) })
             }
-            .onChange(of: displayScale) { _, scale in
-                model.setViewSize(placement.content.size, scale: scale)
+            ScreenOverlays(model: model, config: config, hidesStats: hidesStats)
+                .frame(width: placement.overlays.width, height: placement.overlays.height)
+                .offset(x: placement.overlays.minX, y: placement.overlays.minY)
+                .allowsHitTesting(false)
+            if let controlRow, let row = placement.controlRow {
+                SessionControlRow(controls: controlRow)
+                    .environment(\.layoutDirection, layoutDirection)
+                    .frame(width: row.width, height: row.height)
+                    .offset(x: row.minX, y: row.minY)
             }
         }
-        .ignoresSafeArea()
+        // Pane coordinates are physical: the Mac's screen is never mirrored.
+        .environment(\.layoutDirection, .leftToRight)
+        .onChange(of: placement.content.size, initial: true) { _, size in
+            model.setViewSize(size, scale: displayScale)
+        }
+        .onChange(of: displayScale) { _, scale in
+            model.setViewSize(placement.content.size, scale: scale)
+        }
     }
 
     private struct Placement {
@@ -69,8 +78,7 @@ struct RemoteScreenView: View {
         var controlRow: CGRect?
     }
 
-    private func placement(in proxy: GeometryProxy) -> Placement {
-        let safe = proxy.safeAreaInsets
+    private func placement(in proxy: GeometryProxy, safe: EdgeInsets) -> Placement {
         let isLTR = layoutDirection == .leftToRight
         var insets = ScreenPlacement.Insets(
             top: safe.top, left: isLTR ? safe.leading : safe.trailing, bottom: safe.bottom,

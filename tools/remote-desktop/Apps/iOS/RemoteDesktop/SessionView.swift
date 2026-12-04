@@ -8,7 +8,8 @@ struct SessionView: View {
     let model: SessionModel
     let reconnect: () -> Void
     let close: () -> Void
-    @State private var keyboardToggled = false
+    /// The Keyboard button: the deck's `isLayered` when it was pressed, nil when off (`InputDeckView.keyboardToggle`).
+    @State private var keyboardToggle: Bool?
     @State private var showsTuning = false
     /// What the deck shows, as it reported it.
     @State private var deckLayout = DeckLayout.hidden
@@ -30,7 +31,7 @@ struct SessionView: View {
         let controls = controls
         return NavigationStack {
             ArrangementView {
-                InputDeckView(model: model, keyboardToggled: $keyboardToggled) { layout, laptop in
+                InputDeckView(model: model, keyboardToggle: keyboardToggle) { layout, laptop in
                     if layout != deckLayout { deckLayout = layout }
                     if laptop != isLaptop { isLaptop = laptop }
                 }
@@ -56,6 +57,12 @@ struct SessionView: View {
         }
     }
 
+    /// On in the deck's current pose, or off; a toggle left from another pose counts as off, so one press shows.
+    private func toggleKeyboard() {
+        let isLayered = deckLayout.kind == .hidden || deckLayout.kind == .overlay
+        keyboardToggle = keyboardToggle == isLayered ? nil : isLayered
+    }
+
     /// The controls of the toolbar and of the laptop pose's row. Reads only state that changes at human pace:
     /// `isZoomed` is stored apart from the viewport for this.
     private var controls: SessionControls {
@@ -65,7 +72,7 @@ struct SessionView: View {
             naturalScrolling: Binding(get: { model.trackpadConfiguration.naturalScrolling },
                                       set: { model.trackpadConfiguration.naturalScrolling = $0 }),
             statsDisplay: Binding(get: { model.statsDisplay }, set: { model.statsDisplay = $0 }),
-            showsKeyboard: deckLayout.showsKeyboard, toggleKeyboard: { keyboardToggled.toggle() },
+            showsKeyboard: deckLayout.showsKeyboard, toggleKeyboard: toggleKeyboard,
             canControl: model.canControl, send: model.send, showTuning: { showsTuning = true })
     }
 
