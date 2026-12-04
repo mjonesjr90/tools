@@ -31,6 +31,10 @@ struct MacAgentApp: App {
         if LoopbackSelfTest.isRequested {
             Task { await LoopbackSelfTest.run() }
         }
+        // `-rd.clipboardSelfTest YES`: the clipboard scenario alone, on private pasteboards (M7).
+        if ClipboardSelfTest.isRequested, !LoopbackSelfTest.isRequested {
+            Task { await ClipboardSelfTest.run() }
+        }
         // `-rd.cursorSelfTest YES`: logs what the cursor shape source sees for 4 s (M4 step 12).
         if UserDefaults.standard.bool(forKey: "rd.cursorSelfTest") {
             Task {

@@ -190,6 +190,8 @@ enum LoopbackSelfTest {
                 "RESULT frames=\(count) keyframes=\(keyframes) KB=\(bytes / 1024) fps≈\(count / seconds) "
                     + "latencyMs=\(stats.latencyMs) end=\(reason) codec=\(codec) link=\(linkName)")
         }
+        // After the video RESULT line, so the deploy check does not wait for it (M7).
+        await ClipboardSelfTest.run()
     }
 
     static let links: [String: ThrottledTransport.Link] = [
