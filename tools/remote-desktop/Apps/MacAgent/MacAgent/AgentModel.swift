@@ -43,6 +43,21 @@ final class AgentModel {
     /// The Mac's screen is locked.
     var screenLocked = false
     var fingerprint: String?
+    /// *Share Clipboard* (M7). The controller persists it.
+    var shareClipboard = ClipboardSettings.share
+    /// *Include Private Items*: concealed, transient and auto-generated items are sent too (owner decision Q3).
+    var clipboardIncludesPrivate = ClipboardSettings.includesPrivateItems {
+        didSet { UserDefaults.standard.set(clipboardIncludesPrivate, forKey: ClipboardSettings.privateKey) }
+    }
+    /// The last clipboard transfer, as the menu shows it: types, sizes, direction, time.
+    var clipboardLast: String?
+    /// Set while macOS refuses or asks before pasteboard reads.
+    var clipboardBlocked: String?
+
+    var clipboardLine: String? {
+        guard shareClipboard else { return viewer != nil ? "Clipboard: sharing off" : nil }
+        return clipboardBlocked ?? clipboardLast
+    }
     /// The pairing window's content; nil while it has nothing to show yet.
     var pairing: PairingState?
 

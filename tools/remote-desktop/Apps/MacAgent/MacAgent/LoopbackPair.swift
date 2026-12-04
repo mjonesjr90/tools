@@ -24,17 +24,20 @@ struct LoopbackPair: Sendable {
 
     /// Port for the loopback viewer's own agent; the real agent uses 7300 on Tailscale, the input self-test 7301.
     static let viewerPort: UInt16 = 7302
+    /// Port for the clipboard self-test's agent (M7).
+    static let clipboardTestPort: UInt16 = 7303
 
     /// A screen-streaming agent on 127.0.0.1 that serves one viewer at a time until cancelled, configured
     /// as the real agent (adaptive rate control, HEVC). `link` simulates a slower network (M4-DESIGN §4.4);
-    /// `onStats` gets the session's `AgentStats`.
+    /// `onStats` gets the session's `AgentStats`. `clipboard` is shared with the viewer (M7).
     func runScreenAgent(port: UInt16 = viewerPort, name: String, link: ThrottledTransport.Link = .unlimited,
-                        warmWindow: Duration = .zero,
+                        warmWindow: Duration = .zero, clipboard: (any LocalClipboard)? = nil,
                         onStats: @escaping @Sendable (AgentStats) -> Void = { _ in }) async throws {
         let transport = ThrottledTransport(QUICTransport(tls: agentTLS), link: link)
         let listener = try await transport.listen(on: .loopback(port: port))
         do {
-            try await serve(listener, name: name, source: ScreenVideoSource(warmWindow: warmWindow), onStats: onStats)
+            try await serve(listener, name: name, source: ScreenVideoSource(warmWindow: warmWindow), clipboard: clipboard,
+                            onStats: onStats)
         } catch {
             await listener.stop()
             throw error
@@ -43,12 +46,12 @@ struct LoopbackPair: Sendable {
     }
 
     private func serve(_ listener: any TransportListener, name: String, source: ScreenVideoSource,
-                       onStats: @escaping @Sendable (AgentStats) -> Void) async throws {
+                       clipboard: (any LocalClipboard)?, onStats: @escaping @Sendable (AgentStats) -> Void) async throws {
         for try await connection in listener.connections {
             var configuration = AgentController.sessionConfiguration()
             configuration.agentName = name
             let session = AgentSession(connection: connection, configuration: configuration,
-                                       source: source, inputSink: nil)
+                                       source: source, inputSink: nil, clipboard: clipboard)
             let stats = Task {
                 for await stats in session.agentStats { onStats(stats) }
             }

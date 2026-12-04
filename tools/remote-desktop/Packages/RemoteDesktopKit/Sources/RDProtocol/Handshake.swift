@@ -104,8 +104,9 @@ public struct ClientHandshake: Sendable {
     public mutating func receive(_ message: ControlMessage) -> [Action] {
         if case .failed = state { return [] }
         switch message {
-        case .ping, .pong, .bye, .unknown, .inputStatus, .agentStats:
-            // `inputStatus` and `agentStats` are not part of the handshake; the session handles them.
+        case .ping, .pong, .bye, .unknown, .inputStatus, .agentStats, .clipboardStatus, .clipboardAck:
+            // `inputStatus`, `agentStats` and the clipboard messages are not part of the handshake;
+            // the session handles them.
             return []
 
         case .reject(let reject):
@@ -156,7 +157,7 @@ public struct ClientHandshake: Sendable {
                 return fail(.protocolError, "unexpected videoFailed")
             }
 
-        case .hello, .startVideo, .requestKeyframe, .stats, .stopVideo:
+        case .hello, .startVideo, .requestKeyframe, .stats, .stopVideo, .clipboardPolicy, .clipboardRequest:
             return fail(.protocolError, "agent sent a client-only message")
         }
     }
@@ -301,7 +302,12 @@ public struct AgentHandshake: Sendable {
             case .awaitingHello, .failed: return reject(.protocolError, "stopVideo before hello")
             }
 
-        case .helloAck, .reject, .videoConfig, .inputStatus, .videoFailed, .agentStats:
+        case .clipboardPolicy, .clipboardRequest, .clipboardAck:
+            // Not part of the handshake (M7); the session handles them once the viewer is accepted.
+            if case .awaitingHello = state { return reject(.protocolError, "clipboard message before hello") }
+            return []
+
+        case .helloAck, .reject, .videoConfig, .inputStatus, .videoFailed, .agentStats, .clipboardStatus:
             return reject(.protocolError, "client sent an agent-only message")
         }
     }

@@ -18,6 +18,8 @@ struct SessionControls {
     var canControl: Bool
     var send: (InputEvent) -> Void
     var showTuning: () -> Void
+    /// Clipboard sharing, when the Mac shares clipboards in this session (M7); `nil` hides the control.
+    var clipboard: SessionClipboard? = nil
 
     var disconnectButton: some View {
         Button("Disconnect", systemImage: "xmark", role: .close, action: disconnect)
@@ -51,6 +53,12 @@ struct SessionControls {
             .disabled(!canControl)
     }
 
+    /// The Clipboard control and its panel. Reads the clipboard's state in its own view.
+    @ViewBuilder
+    var clipboardButton: some View {
+        if let clipboard { ClipboardControl(clipboard: clipboard) }
+    }
+
     #if DEBUG
     var tuningButton: some View {
         Button("Trackpad Tuning", systemImage: "slider.horizontal.3", action: showTuning)
@@ -76,6 +84,7 @@ struct SessionControlRow: View {
             controls.inputModeMenu
             controls.keyboardButton
             controls.shortcutsMenu
+            controls.clipboardButton
             #if DEBUG
             controls.tuningButton
             #endif

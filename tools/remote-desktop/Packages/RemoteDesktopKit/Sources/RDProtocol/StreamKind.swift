@@ -10,7 +10,8 @@ public enum StreamKind: UInt8, Sendable, CaseIterable {
     case video = 0x02
     /// Bidirectional, opened by the client (M2).
     case input = 0x03
-    /// Either side (M7).
+    /// Unidirectional, opened by whichever side has a new clipboard (M7). One `ClipboardTransfer`
+    /// (`ClipboardCodec`), ended by FIN. Only when both sides list the `"clipboard"` feature.
     case clipboard = 0x04
     /// Either side (M9).
     case file = 0x05

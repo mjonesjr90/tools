@@ -37,6 +37,16 @@ public enum ControlMessage: Sendable, Equatable {
     /// Agent → client (M4). What the agent's side of the link is doing, about once a second while
     /// streaming. Sent only to a client that lists the `"agentStats"` feature.
     case agentStats(AgentStats)
+    /// Client → agent (M7). Whether the agent may send its clipboard unasked, and how much of it.
+    /// Sent only when both sides list the `"clipboard"` feature, as are the three below.
+    case clipboardPolicy(ClipboardPolicy)
+    /// Agent → client (M7). Whether the Mac's clipboard can be read and written; sent after
+    /// `helloAck` and again whenever a field changes.
+    case clipboardStatus(ClipboardStatus)
+    /// Client → agent (M7). Send the clipboard as it is now, once.
+    case clipboardRequest(ClipboardRequest)
+    /// Receiver → sender (M7). What became of a clipboard transfer, or of a request that sent none.
+    case clipboardAck(ClipboardAck)
     /// A type this build doesn't know. Never sent.
     case unknown(type: String)
 }
@@ -69,6 +79,8 @@ extension Capabilities {
     public static let stopVideoFeature = "stopVideo"
     /// Client: wants `agentStats`.
     public static let agentStatsFeature = "agentStats"
+    /// Agent: has a pasteboard and serves clipboard transfers. Client: sends and accepts them (M7).
+    public static let clipboardFeature = "clipboard"
 }
 
 /// Picks the codec for a video stream (docs/M4-DESIGN.md §2.1): `requested` if the client lists it
@@ -436,5 +448,91 @@ public struct AgentStats: Sendable, Equatable, Codable {
         self.state = state
         self.transportRttMs = transportRttMs
         self.retransmitPercent = retransmitPercent
+    }
+}
+
+// MARK: - Clipboard (M7, docs/M7-DESIGN.md §3.3)
+
+/// What the agent may send unasked.
+public struct ClipboardPolicy: Sendable, Equatable, Codable {
+    /// Send every copy made on the Mac while the session lasts.
+    public var push: Bool
+    /// The most the client takes, by type.
+    public var limits: ClipboardLimits
+
+    public init(push: Bool, limits: ClipboardLimits = .init()) {
+        self.push = push
+        self.limits = limits
+    }
+}
+
+public struct ClipboardStatus: Sendable, Equatable, Codable {
+    public static let reasonOff = "off"
+    public static let reasonDenied = "denied"
+    public static let reasonAsk = "ask"
+
+    public var canRead: Bool
+    public var canWrite: Bool
+    /// Why not, or what stands in the way: `"off"` (sharing is switched off on the Mac),
+    /// `"denied"` (macOS refuses), `"ask"` (macOS will ask at the Mac). An open set.
+    public var reason: String?
+
+    public init(canRead: Bool = true, canWrite: Bool = true, reason: String? = nil) {
+        self.canRead = canRead
+        self.canWrite = canWrite
+        self.reason = reason
+    }
+
+    public static let off = ClipboardStatus(canRead: false, canWrite: false, reason: reasonOff)
+}
+
+public struct ClipboardRequest: Sendable, Equatable, Codable {
+    public var limits: ClipboardLimits
+
+    public init(limits: ClipboardLimits = .init()) {
+        self.limits = limits
+    }
+}
+
+public struct ClipboardAck: Sendable, Equatable, Codable {
+    /// Stored as a string so a result added later still decodes.
+    public struct Result: RawRepresentable, Sendable, Hashable, Codable {
+        public var rawValue: String
+        public init(rawValue: String) { self.rawValue = rawValue }
+
+        /// Written to the receiver's clipboard.
+        public static let applied = Result(rawValue: "applied")
+        /// The same content was already there; nothing was written.
+        public static let unchanged = Result(rawValue: "unchanged")
+        public static let tooLarge = Result(rawValue: "tooLarge")
+        /// No representation of a type the receiver knows.
+        public static let unsupported = Result(rawValue: "unsupported")
+        /// Sharing is off, or (for a request) the clipboard is private.
+        public static let refused = Result(rawValue: "refused")
+        /// A request found nothing to send.
+        public static let empty = Result(rawValue: "empty")
+        public static let failed = Result(rawValue: "failed")
+        /// Local only: a newer copy replaced this one before it was through. Never sent.
+        public static let superseded = Result(rawValue: "superseded")
+
+        public init(from decoder: any Decoder) throws {
+            rawValue = try decoder.singleValueContainer().decode(String.self)
+        }
+
+        public func encode(to encoder: any Encoder) throws {
+            var container = encoder.singleValueContainer()
+            try container.encode(rawValue)
+        }
+    }
+
+    /// The transfer's sequence; 0 for the answer to a request that sent no transfer.
+    public var sequence: UInt32
+    public var result: Result
+    public var summary: ClipboardSummary?
+
+    public init(sequence: UInt32, result: Result, summary: ClipboardSummary? = nil) {
+        self.sequence = sequence
+        self.result = result
+        self.summary = summary
     }
 }

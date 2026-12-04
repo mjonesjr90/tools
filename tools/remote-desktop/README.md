@@ -105,6 +105,24 @@ Both apps sign automatically with team `DS9LN4472U`. Bundle IDs: `com.malcomjone
   spaces. They are sent as ⌃↑, ⌃↓, ⌃→ and ⌃←, so the Mac's Mission Control shortcuts must be on (System
   Settings › Keyboard › Keyboard Shortcuts › Mission Control; on by default).
 
+### Clipboard (M7)
+
+- **Mac → phone:** what you copy on the Mac during a session is on the phone's clipboard within a second, with
+  nothing to tap. Nothing is sent at connect; **Get Mac Clipboard** in the session's clipboard panel fetches what is
+  there now.
+- **Phone → Mac:** the clipboard button (filled when the phone has a new copy) opens a panel. Its **Paste** button
+  sends the phone's clipboard to the Mac and presses ⌘V there, so it lands at the Mac's cursor. Turn off **Also
+  Press ⌘V on the Mac** to only put it on the Mac's clipboard. No ⌘V while the Mac is view-only.
+- **Send Automatically on Return** (Settings on the Macs screen, off by default) sends a new copy when you come back
+  to the app. iOS asks *Allow Paste?* each time unless you set *Settings › Remote Desktop › Paste from Other Apps*
+  to **Allow**.
+- Text, rich text and images. Images up to 8 MB on Wi-Fi and 1 MB on cellular (*Images on Cellular*); text only
+  in Low Data Mode. **Receive Mac Copies** turns off the automatic Mac → phone direction.
+- **Not sent:** items password managers mark as concealed, transient or auto-generated (the agent menu's **Include
+  Private Items** sends them), Finder file copies, and Universal Clipboard items from other devices. What the app
+  writes stays on that device: it is not passed on to your other devices through Universal Clipboard.
+- **Share Clipboard** in the agent's menu turns sharing off on the Mac. Neither side logs clipboard contents.
+
 ### iPhone Duo (M5)
 
 - **Folded like a laptop** (portrait, partly open): the Mac on the top half under a row of controls (Disconnect,

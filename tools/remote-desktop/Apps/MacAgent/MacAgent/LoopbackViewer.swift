@@ -18,6 +18,8 @@ struct LoopbackViewer: View {
     @State private var runTask: Task<Void, Never>?
     @State private var session: ClientSession?
     @State private var layer = AVSampleBufferDisplayLayer()
+    /// The viewer's own clipboard (M7): a uniquely named pasteboard standing in for the phone's.
+    @State private var viewerPasteboard: MacPasteboard?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -34,6 +36,11 @@ struct LoopbackViewer: View {
                 Button(session == nil ? "Connect" : "Disconnect", action: toggle)
             }
             .padding(8)
+            if let session, let viewerPasteboard {
+                LoopbackClipboardPanel(session: session, pasteboard: viewerPasteboard)
+                    .id(ObjectIdentifier(session))
+                    .padding([.horizontal, .bottom], 8)
+            }
         }
         .frame(minWidth: 640, minHeight: 440)
         .onDisappear { stop() }
@@ -51,7 +58,7 @@ struct LoopbackViewer: View {
     private func start() {
         let hello = Hello(deviceName: "Loopback Viewer", deviceModel: "Mac", appVersion: "debug",
                           capabilities: Capabilities(videoCodecs: ["hevc", "h264"], maxVideoWidth: 1920,
-                                                     maxVideoHeight: 1200))
+                                                     maxVideoHeight: 1200, features: [Capabilities.clipboardFeature]))
         let pair: LoopbackPair
         do {
             pair = try LoopbackPair()
@@ -60,12 +67,21 @@ struct LoopbackViewer: View {
             return
         }
         // Its own agent on loopback (M3 step 19): the real one listens on Tailscale only and needs pairing.
-        let agent = Task { try await pair.runScreenAgent(name: "Loopback Agent") }
+        // The agent shares the general pasteboard, as the real one does (unless Share Clipboard is off); the
+        // viewer has a named one, so a copy in TextEdit arrives in the panel and Send to Mac lands where ⌘V finds it.
+        let agentPasteboard = ClipboardSettings.share
+            ? MacPasteboard(includesPrivateItems: ClipboardSettings.includesPrivateItems) : nil
+        let viewerPasteboard = MacPasteboard(pasteboard: MacPasteboard.uniquelyNamed("loopback-viewer"))
+        let agent = Task { try await pair.runScreenAgent(name: "Loopback Agent", clipboard: agentPasteboard) }
+        var configuration = ClientSession.Configuration(
+            hello: hello, video: StartVideo(codec: "hevc", maxWidth: 1920, maxHeight: 1200, fps: 60))
+        configuration.clipboardPolicy = ClipboardPolicy(push: true)
         let session = ClientSession(
             transport: QUICTransport(tls: pair.clientTLS),
             endpoint: Endpoint(host: "127.0.0.1", port: LoopbackPair.viewerPort),
-            configuration: .init(hello: hello, video: StartVideo(codec: "hevc", maxWidth: 1920, maxHeight: 1200, fps: 60)))
+            configuration: configuration, clipboard: viewerPasteboard)
         self.session = session
+        self.viewerPasteboard = viewerPasteboard
         let sink = VideoDisplaySink(layer: layer)
         layer.videoGravity = .resizeAspect
         runTask = Task { @MainActor in
@@ -90,7 +106,11 @@ struct LoopbackViewer: View {
             agent.cancel()
             _ = await (display.value, statsTask.value, events.value)
             status = "Ended: \(reason)"
-            if self.session === session { self.session = nil }
+            viewerPasteboard.pasteboard.releaseGlobally()
+            if self.session === session {
+                self.session = nil
+                self.viewerPasteboard = nil
+            }
         }
     }
 
@@ -109,6 +129,79 @@ struct LoopbackViewer: View {
         case .startingVideo: "Starting video…"
         case .streaming(_, let config): "Streaming \(config.width)×\(config.height) @ \(config.fps) fps"
         case .ended(let reason): "Ended: \(reason)"
+        }
+    }
+}
+
+/// The phone's clipboard panel (M7-DESIGN §4.4), for the loopback viewer: the viewer's clipboard is a named
+/// pasteboard, filled from the text field or with a test image. Shows types and sizes, never contents.
+private struct LoopbackClipboardPanel: View {
+    let session: ClientSession
+    let pasteboard: MacPasteboard
+    @State private var available = false
+    @State private var fromMac = true
+    @State private var draft = ""
+    @State private var line = "Clipboard: waiting for the agent"
+
+    var body: some View {
+        HStack {
+            if available {
+                Toggle("From Mac", isOn: $fromMac)
+                    .onChange(of: fromMac) { _, push in
+                        Task { await session.setClipboardPolicy(ClipboardPolicy(push: push)) }
+                    }
+                TextField("Viewer clipboard text", text: $draft)
+                    .frame(maxWidth: 200)
+                Button("Copy to Viewer") { copy(text: draft) }
+                    .disabled(draft.isEmpty)
+                Button("Copy Test Image") { copy(image: ClipboardSelfTest.testPNG()) }
+                Button("Send to Mac", action: send)
+                Button("Get Mac Clipboard") { Task { await session.requestClipboard() } }
+            }
+            Text(line)
+                .lineLimit(1)
+            Spacer()
+        }
+        .task {
+            for await event in session.clipboardEvents {
+                available = true
+                line = Self.describe(event)
+            }
+        }
+    }
+
+    /// As a copy on the phone would: the viewer's clipboard changes, nothing is sent.
+    private func copy(text: String? = nil, image: Data? = nil) {
+        pasteboard.pasteboard.clearContents()
+        if let text { pasteboard.pasteboard.setString(text, forType: .string) }
+        if let image { pasteboard.pasteboard.setData(image, forType: .png) }
+        line = "Viewer clipboard: \(ClipboardContent(text: text, image: image.map { .init(type: .png, data: $0) }).summary)"
+    }
+
+    /// The Paste button's send: what the viewer holds, whatever the echo filter says.
+    private func send() {
+        Task {
+            let count = await pasteboard.changeCount()
+            switch await pasteboard.read(limits: ClipboardLimits()) {
+            case .content(let content, _):
+                let result = await session.sendClipboard(content, changeCount: count, force: true)
+                line = "Sent \(content.summary): \(result.rawValue)"
+            case .empty: line = "Viewer clipboard is empty"
+            case .skipped(let skip): line = "Viewer clipboard not sent: \(skip)"
+            case .denied: line = "Viewer clipboard could not be read"
+            }
+        }
+    }
+
+    private static func describe(_ event: ClipboardEvent) -> String {
+        switch event {
+        case .received(let summary): "Got \(summary) from the Mac"
+        case .sent(let summary, let result): "Sent \(summary): \(result.rawValue)"
+        case .notSent(let skip): "Not sent: \(skip)"
+        case .requestFailed(let result): "Get Mac Clipboard: \(result.rawValue)"
+        case .status(let status):
+            status.canRead && status.reason == nil ? "Mac clipboard: ready"
+                : "Mac clipboard: \(status.reason ?? (status.canRead ? "ready" : "unavailable"))"
         }
     }
 }
@@ -190,6 +283,8 @@ enum LoopbackSelfTest {
                 "RESULT frames=\(count) keyframes=\(keyframes) KB=\(bytes / 1024) fps≈\(count / seconds) "
                     + "latencyMs=\(stats.latencyMs) end=\(reason) codec=\(codec) link=\(linkName)")
         }
+        // After the video RESULT line, so the deploy check does not wait for it (M7).
+        await ClipboardSelfTest.run()
     }
 
     static let links: [String: ThrottledTransport.Link] = [

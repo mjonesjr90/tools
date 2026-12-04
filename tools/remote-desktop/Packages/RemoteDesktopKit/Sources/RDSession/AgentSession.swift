@@ -35,6 +35,16 @@ public actor AgentSession {
         /// Whether the session adapts the video bitrate, frame rate and resolution to the link
         /// (M4). `.fixed` leaves the source alone, as before.
         public var rateControl: RateControlPolicy = .fixed
+        /// How often the clipboard's change count is checked while a viewer wants copies pushed (M7).
+        public var clipboardPollInterval: Duration = .milliseconds(500)
+        /// The most the agent accepts from a viewer's clipboard.
+        public var clipboardLimits = ClipboardLimits()
+        /// While video is streaming a clipboard transfer is written no faster than this share of
+        /// the video bitrate, and no slower than `clipboardMinBitrate`. Without video it is not paced.
+        public var clipboardVideoShare = 0.5
+        public var clipboardMinBitrate = 1_000_000
+        /// How long a clipboard transfer waits for the viewer's answer.
+        public var clipboardAckTimeout: Duration = .seconds(10)
 
         public init(
             agentName: String, capabilities: Capabilities, sessionID: String = UUID().uuidString,
@@ -72,6 +82,10 @@ public actor AgentSession {
     /// latest value is kept for a slow consumer. **Single consumer.** Finishes when the session ends.
     public nonisolated let agentStats: AsyncStream<AgentStats>
 
+    /// Clipboard traffic (M7), for the menu: what went to the viewer, what came from it, what was
+    /// held back. Types and sizes only. **Single consumer.** Finishes when the session ends.
+    public nonisolated let clipboardEvents: AsyncStream<ClipboardEvent>
+
     /// The viewer's hello, once the handshake has succeeded.
     public private(set) var client: Hello?
     public private(set) var endReason: SessionEndReason?
@@ -89,6 +103,11 @@ public actor AgentSession {
     private let now: @Sendable () -> UInt64
     private let eventContinuation: AsyncStream<Event>.Continuation
     private let agentStatsContinuation: AsyncStream<AgentStats>.Continuation
+    private let clipboardContinuation: AsyncStream<ClipboardEvent>.Continuation
+    private let clipboard: (any LocalClipboard)?
+    /// Exists once a viewer that lists `"clipboard"` is accepted (and we have a clipboard).
+    private var clipboardChannel: ClipboardChannel?
+    private var clipboardEnabled = true
     private var runStartedAt: ContinuousClock.Instant?
     private var meter = VideoMeter()
     /// The gate of the running video start, and the counts of the gates before it: the totals
@@ -154,12 +173,14 @@ public actor AgentSession {
     ///   - cursorShapes: Which pointer the Mac shows, for a viewer that draws the pointer itself.
     ///     The `"cursor"` feature is advertised exactly when this and `inputSink` are given
     ///     (positions and shapes travel on the input stream), whatever the configuration says.
+    ///   - clipboard: The Mac's pasteboard (M7). The `"clipboard"` feature is advertised exactly
+    ///     when this is given, whatever the configuration says.
     ///   - isBusy: Asked when a hello arrives; return true to refuse with `busy` (single-viewer rule).
     ///   - now: The agent clock in microseconds, the same clock that stamps captured frames.
     public init(
         connection: any TransportConnection, configuration: Configuration, source: (any VideoSource)? = nil,
         inputSink: (any InputSink)? = nil, cursorShapes: (any CursorShapeSource)? = nil,
-        isBusy: @escaping @Sendable () -> Bool = { false },
+        clipboard: (any LocalClipboard)? = nil, isBusy: @escaping @Sendable () -> Bool = { false },
         now: @escaping @Sendable () -> UInt64 = { MediaTimestamp.hostNow.microseconds }
     ) {
         self.connection = connection
@@ -171,7 +192,10 @@ public actor AgentSession {
         }
         self.isBusy = isBusy
         self.now = now
+        self.clipboard = clipboard
         var capabilities = configuration.capabilities
+        capabilities.features.removeAll { $0 == Capabilities.clipboardFeature }
+        if clipboard != nil { capabilities.features.append(Capabilities.clipboardFeature) }
         capabilities.features.removeAll { $0 == Capabilities.inputFeature }
         if inputSink != nil { capabilities.features.append(Capabilities.inputFeature) }
         capabilities.features.removeAll { $0 == Capabilities.cursorFeature }
@@ -186,6 +210,7 @@ public actor AgentSession {
                 sessionID: configuration.sessionID))
         (events, eventContinuation) = AsyncStream.makeStream()
         (agentStats, agentStatsContinuation) = AsyncStream.makeStream(bufferingPolicy: .bufferingNewest(1))
+        (clipboardEvents, clipboardContinuation) = AsyncStream.makeStream(bufferingPolicy: .bufferingNewest(16))
     }
 
     /// Serves the connection until it ends. Call once.
@@ -211,6 +236,7 @@ public actor AgentSession {
         graceTask?.cancel()
         inputStatusTask?.cancel()
         statsTask?.cancel()
+        await clipboardChannel?.close()
         await connection.close(.normal)
         // Closing ends every stream, so these finish promptly. Waiting (rather than cancelling)
         // lets the control stream process a goodbye that was already received.
@@ -229,8 +255,19 @@ public actor AgentSession {
         eventContinuation.yield(.ended(reason))
         eventContinuation.finish()
         agentStatsContinuation.finish()
+        clipboardContinuation.finish()
         return reason
     }
+
+    /// The agent's own switch for clipboard sharing (M7), on by default. Off: the pasteboard is
+    /// neither read nor written for this viewer, and it is told `clipboardStatus` `"off"`.
+    public func setClipboardEnabled(_ enabled: Bool) async {
+        clipboardEnabled = enabled
+        await clipboardChannel?.setEnabled(enabled)
+    }
+
+    /// True once a viewer that shares clipboards is connected.
+    public var isClipboardNegotiated: Bool { clipboardChannel != nil }
 
     /// How many input events have been injected so far. For logs: counts only, never the events.
     public nonisolated var inputEventsApplied: UInt64 { inputReceiver?.appliedCount ?? 0 }
@@ -292,6 +329,8 @@ public actor AgentSession {
             // runs on this task, outside the actor.
             inputStreamAccepted = true
             await inputReceiver?.serve(stream)
+        case .clipboard where clipboardChannel != nil && endReason == nil:
+            await clipboardChannel?.serve(stream)
         default:
             // A kind this build doesn't serve or doesn't know, or an input stream that came too
             // early or twice: drain and ignore, never fail the connection.
@@ -312,7 +351,26 @@ public actor AgentSession {
             if endReason == nil { endReason = .peerSaidBye(bye.reason) }
         default:
             await perform(handshake.receive(message, busy: isBusy()))
+            guard let clipboardChannel, endReason == nil else { break }
+            switch message {
+            case .clipboardPolicy(let policy): await clipboardChannel.setPolicy(policy)
+            case .clipboardRequest(let request): await clipboardChannel.handle(request)
+            case .clipboardAck(let ack): await clipboardChannel.handle(ack)
+            default: break
+            }
         }
+    }
+
+    /// How fast a clipboard transfer may be written right now, in bytes per second.
+    private func clipboardPace() -> Int? {
+        guard case .streaming(_, let config) = handshake.state else { return nil }
+        let video = rate?.controller.rate.bitrate ?? config.bitrate
+        return max(configuration.clipboardMinBitrate, Int(Double(video) * configuration.clipboardVideoShare)) / 8
+    }
+
+    private func sendControl(_ message: ControlMessage) async {
+        guard endReason == nil else { return }
+        try? await control?.send(message)
     }
 
     private func perform(_ actions: [AgentHandshake.Action]) async {
@@ -328,6 +386,17 @@ public actor AgentSession {
             // Also before the ack goes out: a pipelined `startVideo` is negotiated against this hello.
             client = hello
             wantsAgentStats = hello.capabilities.features.contains(Capabilities.agentStatsFeature)
+            // The channel exists before the ack goes out, so the viewer's first clipboard stream finds it.
+            if let clipboard, hello.capabilities.features.contains(Capabilities.clipboardFeature) {
+                var channel = ClipboardChannel.Configuration()
+                channel.receiveLimits = configuration.clipboardLimits
+                channel.pollInterval = configuration.clipboardPollInterval
+                channel.ackTimeout = configuration.clipboardAckTimeout
+                clipboardChannel = ClipboardChannel(
+                    connection: connection, clipboard: clipboard, configuration: channel, events: clipboardContinuation,
+                    pace: { [weak self] in await self?.clipboardPace() },
+                    sendControl: { [weak self] in await self?.sendControl($0) })
+            }
         }
         for action in actions {
             switch action {
@@ -341,6 +410,10 @@ public actor AgentSession {
                 if inputNegotiated {
                     await refreshInputStatus()
                     startInputStatusPolling()
+                }
+                if let clipboardChannel {
+                    if !clipboardEnabled { await clipboardChannel.setEnabled(false) }
+                    await clipboardChannel.startWatching()
                 }
             case .startVideo(let request):
                 scheduleStart(request)
