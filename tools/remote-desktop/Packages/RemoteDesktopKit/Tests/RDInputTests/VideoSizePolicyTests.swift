@@ -78,4 +78,21 @@ import Testing
         let odd = VideoSizePolicy.box(viewSize: CGSize(width: 100, height: 100), screenScale: 0, zoom: .nan, native: (0, 0))
         #expect(odd.maxWidth >= 2 && odd.maxHeight >= 2)
     }
+
+    /// M5: the box for each pose of the iPhone Duo (docs/M5-DESIGN.md §3.1), from the content
+    /// rectangle `ScreenPlacement` gives.
+    @Test func theBoxFollowsTheDuoPoses() {
+        let poses: [(view: CGSize, width: Int, height: Int)] = [
+            (CGSize(width: 382, height: 678), 1146, 746),  // outer display, portrait
+            (CGSize(width: 594, height: 384), 1774, 1152),  // outer display, landscape
+            (CGSize(width: 867, height: 587), 2602, 1690),  // open flat, landscape
+            (CGSize(width: 669, height: 951), 2008, 1304),  // open flat, portrait
+            (CGSize(width: 669, height: 419.5), 1938, 1260),  // laptop, under the control row
+            (CGSize(width: 455.5, height: 669), 1368, 888),  // book
+        ]
+        for pose in poses {
+            let box = VideoSizePolicy.box(viewSize: pose.view, screenScale: 3, zoom: 1, native: Self.native)
+            #expect(box.maxWidth == pose.width && box.maxHeight == pose.height, "\(pose.view)")
+        }
+    }
 }

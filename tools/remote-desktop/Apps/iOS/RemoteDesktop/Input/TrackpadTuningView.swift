@@ -24,6 +24,12 @@ struct TrackpadTuningView: View {
                     Toggle("Hold to Drag", isOn: $configuration.holdToDragEnabled)
                     slider("Drag Lift Grace", value: $configuration.dragLiftGrace, in: 0...0.8, format: "%.3f s")
                 }
+                Section("Gestures") {
+                    Toggle("Three-Finger Swipes", isOn: Binding(
+                        get: { configuration.threeFingerSwipes != .off },
+                        set: { configuration.threeFingerSwipes = $0 ? ThreeFingerSwipes() : .off }))
+                    slider("Swipe Distance", value: $configuration.swipeDistance, in: 20...120, format: "%.0f pt")
+                }
                 Section {
                     Button("Reset to Defaults", role: .destructive) { configuration = TrackpadConfiguration() }
                 }

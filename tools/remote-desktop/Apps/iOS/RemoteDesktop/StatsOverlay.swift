@@ -121,6 +121,18 @@ struct StatsOverlay: View {
     }
 }
 
+extension StatsOverlay.Values {
+    /// The session's values now. Reads the stats, so call it inside the view that shows them (`Isolated`).
+    @MainActor
+    init(model: SessionModel, config: VideoConfig) {
+        self.init(
+            config: config, stats: model.stats, agentStats: model.agentStats, roundTrip: model.roundTrip,
+            receivedBitrate: model.receivedBitrate, displayedFps: model.displayedFps, inputStats: model.inputStats,
+            timeline: model.timeline, network: model.network.kind, constrained: model.network.constrained,
+            fellBackToH264: model.fellBackToH264)
+    }
+}
+
 #Preview("M4 agent") {
     let config = VideoConfig(codec: "hevc", width: 2034, height: 1326, fps: 60, bitrate: 6_000_000, displayID: 1,
                              displayWidthPoints: 1512, displayHeightPoints: 982, nativeWidth: 3024, nativeHeight: 1964)

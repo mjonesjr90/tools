@@ -13,6 +13,9 @@ struct HostsView: View {
     @State private var showingSession = false
     @State private var addingHost = false
     @State private var forgetting: PairedHost?
+    #if DEBUG
+    @State private var startedDemo = false
+    #endif
     @Environment(\.scenePhase) private var scenePhase
 
     init(store: HostStore = HostStore()) {
@@ -101,6 +104,14 @@ struct HostsView: View {
         .onAppear {
             session.onConnected = { [store] id in store.noteConnected(id) }
             session.onNeedsPairing = { [store] id in store.markNeedsPairing(id) }
+            #if DEBUG
+            // Once per launch: closing the demo goes back to the list.
+            if SessionModel.launchesDemoSession, !startedDemo {
+                startedDemo = true
+                session.startDemo()
+                showingSession = true
+            }
+            #endif
         }
         .onChange(of: scenePhase) { _, phase in
             switch phase {

@@ -1,3 +1,4 @@
+import RDInput
 import RDProtocol
 import RDSession
 import SwiftUI
@@ -7,8 +8,13 @@ struct SessionView: View {
     let model: SessionModel
     let reconnect: () -> Void
     let close: () -> Void
-    @State private var showsKeyboard = false
+    /// The Keyboard button: the deck's `isLayered` when it was pressed, nil when off (`InputDeckView.keyboardToggle`).
+    @State private var keyboardToggle: Bool?
     @State private var showsTuning = false
+    /// What the deck shows, as it reported it.
+    @State private var deckLayout = DeckLayout.hidden
+    /// The iPhone Duo folded like a laptop (`DeckLayout.isLaptop`).
+    @State private var isLaptop = false
 
     var body: some View {
         if let stream = model.shownStream {
@@ -18,137 +24,75 @@ struct SessionView: View {
         }
     }
 
-    /// The Mac's screen, full screen, with the input surfaces over it and the keyboard as an overlay (M2-DESIGN §4.5).
+    /// The Mac's screen with the input deck (M5-DESIGN §3.3): an `ArrangementView` that layers the deck over the
+    /// screen when the device is flat (every iPhone and iPad, and the iPhone Duo open or closed), and puts it
+    /// below or beside the screen when the Duo is folded like a laptop or a book.
     private func streaming(agentName: String, config: VideoConfig) -> some View {
-        NavigationStack {
-            RemoteScreenView(model: model, capturesKeyboard: !showsTuning)
-                .ignoresSafeArea()
-                // Each overlay reads its fast-changing state inside `Isolated`, so a stats tick or input-status
-                // change re-renders only that overlay, not this view and its toolbar: an open menu would
-                // otherwise be rebuilt every second and flicker.
-                .overlay(alignment: .top) { Isolated {
-                    if let badge = model.badge {
-                        Label(badge, systemImage: "arrow.triangle.2.circlepath")
-                            .font(.footnote.bold())
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 6)
-                            .background(.thinMaterial, in: .capsule)
-                            .padding(.top, 4)
-                            .allowsHitTesting(false)
-                            .symbolEffect(.rotate, options: .repeat(.continuous))
-                    } else {
-                        inputBanner
-                    }
-                } }
-                .overlay(alignment: .bottomLeading) {
-                    if !showsKeyboard, model.statsDisplay != .off {
-                        Isolated {
-                            StatsOverlay(values: statsValues(config: config), detailed: model.statsDisplay == .detailed)
-                        }
-                        .padding()
-                        .allowsHitTesting(false)
-                    }
+        let controls = controls
+        return NavigationStack {
+            ArrangementView {
+                InputDeckView(model: model, keyboardToggle: keyboardToggle) { layout, laptop in
+                    if layout != deckLayout { deckLayout = layout }
+                    if laptop != isLaptop { isLaptop = laptop }
                 }
-                .overlay(alignment: .bottom) {
-                    if showsKeyboard {
-                        InputDeckView(isEnabled: model.canControl, onInput: model.send)
-                            .transition(.move(edge: .bottom))
-                    }
-                }
-                .animation(.snappy, value: showsKeyboard)
-                .navigationTitle(agentName)
-                .navigationBarTitleDisplayMode(.inline)
-                .toolbarBackground(.hidden, for: .navigationBar)
-                .toolbar { sessionToolbar }
-                .onChange(of: showsKeyboard) { _, shown in
-                    if !shown { model.send(.releaseAll) }
-                }
-                .sheet(isPresented: $showsTuning) {
-                    TrackpadTuningView(configuration: Binding(
-                        get: { model.trackpadConfiguration },
-                        set: { model.trackpadConfiguration = $0 }))
-                    .presentationDetents([.medium, .large])
-                }
+            } secondary: {
+                RemoteScreenView(model: model, config: config, capturesKeyboard: !showsTuning,
+                                 hidesStats: deckLayout.kind == .overlay, controlRow: isLaptop ? controls : nil)
+            }
+            .arrangementViewStyle(.overlay)
+            .background(.black, ignoresSafeAreaEdges: .all)
+            .navigationTitle(agentName)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbarBackground(.hidden, for: .navigationBar)
+            .toolbar { sessionToolbar(controls) }
+            // Folded like a laptop the screen pane shows its own control row instead (Q1 = B).
+            .toolbarVisibility(isLaptop ? .hidden : .automatic, for: .navigationBar)
+            .statusBarHidden(isLaptop)
+            .sheet(isPresented: $showsTuning) {
+                TrackpadTuningView(configuration: Binding(
+                    get: { model.trackpadConfiguration },
+                    set: { model.trackpadConfiguration = $0 }))
+                .presentationDetents([.medium, .large])
+            }
         }
     }
 
+    /// On in the deck's current pose, or off; a toggle left from another pose counts as off, so one press shows.
+    private func toggleKeyboard() {
+        let isLayered = deckLayout.kind == .hidden || deckLayout.kind == .overlay
+        keyboardToggle = keyboardToggle == isLayered ? nil : isLayered
+    }
+
+    /// The controls of the toolbar and of the laptop pose's row. Reads only state that changes at human pace:
+    /// `isZoomed` is stored apart from the viewport for this.
+    private var controls: SessionControls {
+        SessionControls(
+            disconnect: close, isZoomed: model.isZoomed, fit: model.fitToView,
+            inputMode: Binding(get: { model.inputMode }, set: { model.inputMode = $0 }),
+            naturalScrolling: Binding(get: { model.trackpadConfiguration.naturalScrolling },
+                                      set: { model.trackpadConfiguration.naturalScrolling = $0 }),
+            statsDisplay: Binding(get: { model.statsDisplay }, set: { model.statsDisplay = $0 }),
+            showsKeyboard: deckLayout.showsKeyboard, toggleKeyboard: toggleKeyboard,
+            canControl: model.canControl, send: model.send, showTuning: { showsTuning = true })
+    }
+
+    /// One item each, so the bar can drop the least needed first where it is short (M5-DESIGN §3.4).
     @ToolbarContentBuilder
-    private var sessionToolbar: some ToolbarContent {
-        ToolbarItem(placement: .cancellationAction) {
-            Button("Disconnect", systemImage: "xmark", role: .close, action: close)
+    private func sessionToolbar(_ controls: SessionControls) -> some ToolbarContent {
+        ToolbarItem(placement: .cancellationAction) { controls.disconnectButton }
+            .visibilityPriority(.high)
+        if controls.isZoomed {
+            ToolbarItem(placement: .primaryAction) { controls.fitButton }
+                .visibilityPriority(.low)
         }
-        ToolbarItemGroup(placement: .primaryAction) {
-            if model.isZoomed {
-                Button("Fit", systemImage: "arrow.down.right.and.arrow.up.left", action: model.fitToView)
-            }
-            Menu("Input Mode", systemImage: inputModeSymbol) {
-                Picker("Input Mode", selection: Binding(get: { model.inputMode }, set: { model.inputMode = $0 })) {
-                    Label("Trackpad", systemImage: "rectangle.and.hand.point.up.left").tag(SessionModel.InputMode.trackpad)
-                    Label("Direct Touch", systemImage: "hand.point.up.left").tag(SessionModel.InputMode.direct)
-                }
-                Toggle("Natural Scrolling", isOn: Binding(
-                    get: { model.trackpadConfiguration.naturalScrolling },
-                    set: { model.trackpadConfiguration.naturalScrolling = $0 }))
-                Picker("Statistics", systemImage: "gauge.with.dots.needle.33percent",
-                       selection: Binding(get: { model.statsDisplay }, set: { model.statsDisplay = $0 })) {
-                    ForEach(SessionSettings.StatsDisplay.allCases) { Text($0.title).tag($0) }
-                }
-                .pickerStyle(.menu)
-            }
-            Button(showsKeyboard ? "Hide Keyboard" : "Show Keyboard",
-                   systemImage: showsKeyboard ? "keyboard.chevron.compact.down" : "keyboard") {
-                showsKeyboard.toggle()
-            }
-            ShortcutsMenu(onInput: model.send)
-                .disabled(!model.canControl)
-            #if DEBUG
-            Button("Trackpad Tuning", systemImage: "slider.horizontal.3") { showsTuning = true }
-            #endif
-        }
-    }
-
-    private func statsValues(config: VideoConfig) -> StatsOverlay.Values {
-        StatsOverlay.Values(
-            config: config, stats: model.stats, agentStats: model.agentStats, roundTrip: model.roundTrip,
-            receivedBitrate: model.receivedBitrate, displayedFps: model.displayedFps, inputStats: model.inputStats,
-            timeline: model.timeline, network: model.network.kind, constrained: model.network.constrained,
-            fellBackToH264: model.fellBackToH264)
-    }
-
-    private var inputModeSymbol: String {
-        model.inputMode == .trackpad ? "rectangle.and.hand.point.up.left" : "hand.point.up.left"
-    }
-
-    /// "View only" when the Mac won't take input, and a lock badge while a password field has focus there.
-    @ViewBuilder
-    private var inputBanner: some View {
-        if let message = viewOnlyMessage {
-            Label(message, systemImage: "eye")
-                .font(.footnote)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
-                .background(.thinMaterial, in: .capsule)
-                .padding(.top, 4)
-                .allowsHitTesting(false)
-        } else if model.inputStatus?.secureInput == true {
-            Label("Secure input on the Mac", systemImage: "lock.fill")
-                .font(.footnote)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
-                .background(.thinMaterial, in: .capsule)
-                .padding(.top, 4)
-                .allowsHitTesting(false)
-        }
-    }
-
-    private var viewOnlyMessage: String? {
-        guard let status = model.inputStatus else { return "View only: the Mac agent doesn't accept input" }
-        if status.enabled { return nil }
-        switch status.reason {
-        case .accessibilityDenied: return "View only: allow Accessibility for Remote Desktop Agent on the Mac"
-        case .disabled: return "View only: control is switched off on the Mac"
-        default: return "View only"
-        }
+        ToolbarItem(placement: .primaryAction) { controls.inputModeMenu }
+        ToolbarItem(placement: .primaryAction) { controls.keyboardButton }
+            .visibilityPriority(.high)
+        ToolbarItem(placement: .primaryAction) { controls.shortcutsMenu }
+        #if DEBUG
+        ToolbarItem(placement: .primaryAction) { controls.tuningButton }
+            .visibilityPriority(.low)
+        #endif
     }
 
     private var status: some View {
@@ -242,12 +186,4 @@ struct SessionView: View {
         default: .secondary
         }
     }
-}
-
-/// Runs `content` in its own body, so the observable state it reads invalidates only this view and not the
-/// view that contains it.
-private struct Isolated<Content: View>: View {
-    @ViewBuilder let content: () -> Content
-
-    var body: some View { content() }
 }
