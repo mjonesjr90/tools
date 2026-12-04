@@ -122,6 +122,49 @@ final class RecordingVerifier: PeerVerifier {
         await loopback.tearDown()
     }
 
+    /// M7: the viewer's clipboard is the first stream the **client** opens unidirectionally. A
+    /// full-size transfer (8 MiB, four times the per-stream window) written in 16 KiB pieces, as
+    /// `ClipboardChannel` does, arrives whole, beside a second, small one.
+    @Test func aClientOpenedUnidirectionalStreamCarriesAFullSizeClipboard() async throws {
+        let loopback = try await Self.makeLoopback()
+        let size = 8 << 20
+        let client = loopback.client
+        let sender = Task {
+            let big = try await client.openStream(.clipboard, direction: .unidirectional)
+            #expect(big.isUnidirectional)
+            var offset = 0
+            while offset < size {
+                let end = min(offset + 16 * 1024, size)
+                let piece = Data((offset..<end).map { UInt8(truncatingIfNeeded: $0 / 251) })
+                try await big.send(piece, endOfStream: end == size)
+                offset = end
+            }
+            let small = try await client.openStream(.clipboard, direction: .unidirectional)
+            try await small.send(Data("small".utf8), endOfStream: true)
+        }
+        let server = loopback.server
+        let sizes: [Int] = try await within(.seconds(30) * ciSlack) {
+            var sizes: [Int] = []
+            for try await stream in server.inboundStreams {
+                #expect(stream.isUnidirectional)
+                #expect(try await stream.readKindByte() == StreamKind.clipboard.rawValue)
+                let payload = try await stream.readToEnd(limit: size)
+                if payload.count == size {
+                    #expect(payload[0] == 0 && payload[size - 1] == UInt8(truncatingIfNeeded: (size - 1) / 251))
+                    #expect(payload[5_000_000] == UInt8(truncatingIfNeeded: 5_000_000 / 251))
+                } else {
+                    #expect(payload == Data("small".utf8))
+                }
+                sizes.append(payload.count)
+                if sizes.count == 2 { break }
+            }
+            return sizes
+        }
+        #expect(sizes.sorted() == [5, size])
+        try await within { try await sender.value }
+        await loopback.tearDown()
+    }
+
     @Test func datagramEcho() async throws {
         let loopback = try await Self.makeLoopback()
         let server = loopback.server

@@ -41,6 +41,16 @@ public actor ClientSession {
         /// Send `startVideo` right behind `hello` instead of waiting for the ack (M4): one round
         /// trip less to the first frame. Works with every agent; `false` keeps the M3 order.
         public var pipelineStart = true
+        /// What the agent may send of its clipboard unasked (M7). `nil` sends no policy, and the
+        /// agent then pushes nothing; `setClipboardPolicy` changes it during the session.
+        public var clipboardPolicy: ClipboardPolicy?
+        /// The most this side accepts from the agent's clipboard.
+        public var clipboardLimits = ClipboardLimits()
+        /// The pace of a clipboard transfer to the agent, in bits per second, so that key and
+        /// pointer events keep moving beside it. `nil` does not pace.
+        public var clipboardUploadBitrate: Int? = 4_000_000
+        /// How long a clipboard transfer waits for the agent's answer.
+        public var clipboardAckTimeout: Duration = .seconds(10)
 
         public init(
             hello: Hello, video: StartVideo? = nil, handshakeTimeout: Duration = .seconds(5),
@@ -100,6 +110,17 @@ public actor ClientSession {
     /// value is kept for a slow consumer. **Single consumer.** Finishes when the session ends.
     public nonisolated let agentStats: AsyncStream<AgentStats>
 
+    /// Clipboard traffic (M7): what arrived from the Mac, what became of what was sent, and the
+    /// agent's `clipboardStatus`. Types and sizes only, never contents. **Single consumer.**
+    /// Finishes when the session ends.
+    public nonisolated let clipboardEvents: AsyncStream<ClipboardEvent>
+
+    /// The agent's latest `clipboardStatus`, or `nil` if clipboards are not shared in this session
+    /// (the agent has none, this side's hello did not list `"clipboard"`, or no clipboard was given).
+    public private(set) var clipboardStatus: ClipboardStatus?
+    /// True once the handshake has found that both sides share clipboards.
+    public var isClipboardNegotiated: Bool { clipboardChannel != nil }
+
     public private(set) var state: State = .idle
     /// The agent's latest `inputStatus`, or `nil` if it has not sent one (it has no input support,
     /// or this side's hello did not list `"input"`).
@@ -135,6 +156,10 @@ public actor ClientSession {
     private let frameContinuation: AsyncStream<EncodedFrame>.Continuation
     private let statsContinuation: AsyncStream<ClientStats>.Continuation
     private let agentStatsContinuation: AsyncStream<AgentStats>.Continuation
+    private let clipboardContinuation: AsyncStream<ClipboardEvent>.Continuation
+    private let clipboard: (any LocalClipboard)?
+    private var clipboardChannel: ClipboardChannel?
+    private var clipboardPolicy: ClipboardPolicy?
     private var reorder: FrameReorderBuffer
     private var inboundTask: Task<Void, Never>?
     private var videoTimerTask: Task<Void, Never>?
@@ -164,19 +189,27 @@ public actor ClientSession {
     /// - Parameter now: The local clock in microseconds. Injectable for tests.
     public init(
         transport: any Transport, endpoint: Endpoint, configuration: Configuration,
+        clipboard: (any LocalClipboard)? = nil,
         now: @escaping @Sendable () -> UInt64 = { MediaTimestamp.hostNow.microseconds }
     ) {
-        self.init(transport: transport, endpoints: [endpoint], configuration: configuration, now: now)
+        self.init(
+            transport: transport, endpoints: [endpoint], configuration: configuration, clipboard: clipboard, now: now)
     }
 
     /// - Parameters:
     ///   - endpoints: Where the agent may be, tried in order until one connects: its Tailscale
     ///     address, then its MagicDNS name (`PairedHost.endpoints`).
+    ///   - clipboard: This device's pasteboard (M7). The Mac's copies are written to it, when the
+    ///     agent shares clipboards and `configuration.hello` lists `Capabilities.clipboardFeature`.
     ///   - now: The local clock in microseconds. Injectable for tests.
     public init(
         transport: any Transport, endpoints: [Endpoint], configuration: Configuration,
+        clipboard: (any LocalClipboard)? = nil,
         now: @escaping @Sendable () -> UInt64 = { MediaTimestamp.hostNow.microseconds }
     ) {
+        self.clipboard = clipboard
+        clipboardPolicy = configuration.clipboardPolicy
+        (clipboardEvents, clipboardContinuation) = AsyncStream.makeStream(bufferingPolicy: .bufferingNewest(16))
         self.transport = transport
         self.endpoints = endpoints
         self.configuration = configuration
@@ -248,6 +281,7 @@ public actor ClientSession {
         videoTimerTask?.cancel()
         input.withLock { $0.isOpen = false }
         inputSignalContinuation.finish()
+        await clipboardChannel?.close()
         await connection.close(.normal)
         // Closing ends the inbound streams; cancelling covers a transport that is slow to say so.
         inboundTask?.cancel()
@@ -339,6 +373,67 @@ public actor ClientSession {
     /// False while no video is streaming.
     public nonisolated var isCursorLocal: Bool { input.withLock { $0.cursorLocal } }
 
+    // MARK: Clipboard (M7)
+
+    /// Tells the agent whether it may send the Mac's copies unasked, and how much of them. Call it
+    /// when the setting or the network changes; before the handshake it is kept and sent then.
+    public func setClipboardPolicy(_ policy: ClipboardPolicy) async {
+        guard policy != clipboardPolicy else { return }
+        clipboardPolicy = policy
+        guard clipboardChannel != nil, endReason == nil else { return }
+        try? await control?.send(.clipboardPolicy(policy))
+    }
+
+    /// Sends this device's clipboard to the Mac. The app reads it (the system Paste button, or
+    /// `UIPasteboard` when the user allows that) and passes what it read.
+    /// - Parameters:
+    ///   - changeCount: The pasteboard's change count when `content` was read.
+    ///   - limits: The most to send; representations over a cap are left out.
+    ///   - force: Send even if the Mac is known to hold this already (the user tapped Paste).
+    /// - Returns: `.applied` or `.unchanged` when the Mac has it. `.unchanged` also for an echo
+    ///   that was not sent; `.tooLarge`, `.refused`, `.superseded`; `.failed` when clipboards are
+    ///   not shared in this session or the agent did not answer.
+    @discardableResult
+    public func sendClipboard(
+        _ content: ClipboardContent, changeCount: Int, limits: ClipboardLimits = .init(), force: Bool = false
+    ) async -> ClipboardAck.Result {
+        guard let clipboardChannel, endReason == nil else { return .failed }
+        return await clipboardChannel.send(
+            content, changeCount: changeCount, reason: force ? .requested : .copy, limits: limits, force: force)
+    }
+
+    /// Asks the agent for the Mac's clipboard as it is now ("Get Mac Clipboard"). It arrives like
+    /// any copy (`ClipboardEvent.received`); if there is nothing to send, `.requestFailed` says why.
+    public func requestClipboard(limits: ClipboardLimits = .init()) async {
+        guard clipboardChannel != nil, endReason == nil else { return }
+        try? await control?.send(.clipboardRequest(ClipboardRequest(limits: limits)))
+    }
+
+    private func startClipboard(agent: Capabilities) async {
+        guard clipboardChannel == nil, let clipboard, let connection,
+            agent.features.contains(Capabilities.clipboardFeature),
+            configuration.hello.capabilities.features.contains(Capabilities.clipboardFeature)
+        else { return }
+        var channel = ClipboardChannel.Configuration()
+        channel.receiveLimits = configuration.clipboardLimits
+        channel.ackTimeout = configuration.clipboardAckTimeout
+        let rate = configuration.clipboardUploadBitrate.map { $0 / 8 }
+        let created = ClipboardChannel(
+            connection: connection, clipboard: clipboard, configuration: channel, events: clipboardContinuation,
+            pace: { rate }, sendControl: { [weak self] in await self?.sendControl($0) })
+        clipboardChannel = created
+        await created.start()
+        // The agent sends nothing before it has a policy, so the channel is ready for its first stream.
+        if let clipboardPolicy { try? await control?.send(.clipboardPolicy(clipboardPolicy)) }
+    }
+
+    private func sendControl(_ message: ControlMessage) async {
+        guard endReason == nil else { return }
+        try? await control?.send(message)
+    }
+
+    private func clipboardChannelForStream() -> ClipboardChannel? { clipboardChannel }
+
     /// Asks for video, or changes the request, on an established session.
     public func requestVideo(_ request: StartVideo) async {
         await perform(handshake.requestVideo(request))
@@ -426,8 +521,12 @@ public actor ClientSession {
 
     private nonisolated func receive(_ stream: any TransportStream) async {
         guard let kindByte = try? await stream.readKindByte() else { return }
+        if StreamKind(rawValue: kindByte) == .clipboard, let channel = await clipboardChannelForStream() {
+            await channel.serve(stream)
+            return
+        }
         guard StreamKind(rawValue: kindByte) == .video else {
-            // A kind this build doesn't know: drain and ignore, never fail the connection.
+            // A kind this build doesn't know or doesn't expect: drain and ignore, never fail the connection.
             while let chunk = try? await stream.receive(atMost: 64 * 1024), !chunk.endOfStream {}
             return
         }
@@ -586,6 +685,12 @@ public actor ClientSession {
             eventContinuation.yield(.inputStatus(status))
         case .agentStats(let stats):
             agentStatsContinuation.yield(stats)
+        case .clipboardStatus(let status):
+            guard clipboardChannel != nil, status != clipboardStatus else { break }
+            clipboardStatus = status
+            clipboardContinuation.yield(.status(status))
+        case .clipboardAck(let ack):
+            await clipboardChannel?.handle(ack)
         default:
             await perform(handshake.receive(message))
             armTimeout()
@@ -601,6 +706,7 @@ public actor ClientSession {
                 mark(\.establishedMs)
                 startPinging()
                 startInput(agent: ack.capabilities)
+                await startClipboard(agent: ack.capabilities)
             case .configured:
                 mark(\.configuredMs)
                 startVideoTimer()
@@ -697,6 +803,7 @@ public actor ClientSession {
         frameContinuation.finish()
         statsContinuation.finish()
         agentStatsContinuation.finish()
+        clipboardContinuation.finish()
         return reason
     }
 }
