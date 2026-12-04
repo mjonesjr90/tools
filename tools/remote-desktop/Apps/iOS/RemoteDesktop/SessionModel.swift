@@ -139,6 +139,11 @@ final class SessionModel {
     private(set) var network = NetworkKind.Status()
     @ObservationIgnored private var networkTask: Task<Void, Never>?
 
+    // MARK: Clipboard (M7-DESIGN §4.4)
+
+    /// Clipboard sharing with the Mac. Its state is read only by the clipboard control's own views.
+    let clipboard = SessionClipboard()
+
     var isActive: Bool {
         switch phase {
         case .connecting, .handshaking, .connected, .streaming: true
@@ -196,7 +201,7 @@ final class SessionModel {
             appVersion: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0",
             capabilities: Capabilities(videoCodecs: codecs, maxVideoWidth: 3840, maxVideoHeight: 2160, maxFps: fps,
                                       features: [Capabilities.inputFeature, Capabilities.agentStatsFeature,
-                                                 Capabilities.cursorFeature]))
+                                                 Capabilities.cursorFeature, Capabilities.clipboardFeature]))
         let request: StartVideo
         if var last = lastVideoRequest {
             // Reconnecting: the same request, under today's ceiling.
@@ -218,11 +223,16 @@ final class SessionModel {
                                  maxBitrate: Self.maxBitrate(for: network))
         }
         lastVideoRequest = request
+        var configuration = ClientSession.Configuration(hello: hello, video: request)
+        // Nothing travels at connect (Q2): the policy only lets the Mac send what is copied from now on.
+        configuration.clipboardPolicy = clipboard.policy(for: network)
         let session = ClientSession(
             transport: QUICTransport(tls: .client(identity: identity, pinning: host.fingerprint)),
             endpoints: host.endpoints,
-            configuration: .init(hello: hello, video: request))
+            configuration: configuration,
+            clipboard: clipboard.pasteboard)
         self.session = session
+        clipboard.attach(session)
         let network = self.network
         Task { await session.setNetwork(network.kind, constrained: network.constrained) }
 
@@ -264,8 +274,14 @@ final class SessionModel {
                     self.agentStats = stats
                 }
             }
+            let clipboardEvents = Task { @MainActor [weak self] in
+                for await event in session.clipboardEvents {
+                    guard let self, self.session === session else { continue }
+                    self.clipboard.handle(event)
+                }
+            }
             let reason = await session.run()
-            _ = await (events.value, display.value, stats.value, agentStats.value)
+            _ = await (events.value, display.value, stats.value, agentStats.value, clipboardEvents.value)
             guard let self, self.session === session else { return }
             self.session = nil
             self.sessionEnded(reason)
@@ -426,6 +442,7 @@ final class SessionModel {
         pausedInBackground = false
         endBackgroundTask()
         dropSession()
+        clipboard.reset()
         phase = .idle
     }
 
@@ -798,6 +815,7 @@ final class SessionModel {
         log.notice("network \(status.kind ?? "none", privacy: .public)\(status.constrained ? " (Low Data Mode)" : "", privacy: .public)")
         network = status
         if let session { Task { await session.setNetwork(status.kind, constrained: status.constrained) } }
+        clipboard.networkChanged(status)
         // The ceiling travels in `StartVideo.maxBitrate` too.
         scheduleVideoUpdate()
     }
@@ -823,11 +841,19 @@ final class SessionModel {
             if case .handshaking = phase, let host { onConnected(host.id) }
             agentFeatures = ack.capabilities.features
             phase = .connected(agentName: ack.agentName, version: ack.version)
-            if let session { Task { self.endpoint = await session.connectedEndpoint ?? self.endpoint } }
+            if let session {
+                Task {
+                    self.endpoint = await session.connectedEndpoint ?? self.endpoint
+                    self.clipboard.established(session, negotiated: await session.isClipboardNegotiated)
+                }
+            }
         case .state(.streaming(let ack, let config)):
             phase = .streaming(agentName: ack.agentName, config)
             agentFeatures = ack.capabilities.features
             lastStream = ShownStream(agentName: ack.agentName, config: config)
+            if let session, !clipboard.isAvailable {
+                Task { self.clipboard.established(session, negotiated: await session.isClipboardNegotiated) }
+            }
             videoFailed = nil
             badge = nil
             lostAt = nil
