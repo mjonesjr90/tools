@@ -18,58 +18,70 @@ struct SessionView: View {
         }
     }
 
-    /// The Mac's screen, full screen, with the input surfaces over it and the keyboard as an overlay (M2-DESIGN §4.5).
+    /// The Mac's screen with the input deck (M5-DESIGN §3.3): an `ArrangementView` that layers the deck over the
+    /// screen when the device is flat (every iPhone and iPad, and the iPhone Duo open or closed), and puts it
+    /// below or beside the screen when the Duo is folded like a laptop or a book.
     private func streaming(agentName: String, config: VideoConfig) -> some View {
         NavigationStack {
-            RemoteScreenView(model: model, capturesKeyboard: !showsTuning)
-                .ignoresSafeArea()
-                // Each overlay reads its fast-changing state inside `Isolated`, so a stats tick or input-status
-                // change re-renders only that overlay, not this view and its toolbar: an open menu would
-                // otherwise be rebuilt every second and flicker.
-                .overlay(alignment: .top) { Isolated {
-                    if let badge = model.badge {
-                        Label(badge, systemImage: "arrow.triangle.2.circlepath")
-                            .font(.footnote.bold())
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 6)
-                            .background(.thinMaterial, in: .capsule)
-                            .padding(.top, 4)
-                            .allowsHitTesting(false)
-                            .symbolEffect(.rotate, options: .repeat(.continuous))
-                    } else {
-                        inputBanner
-                    }
-                } }
-                .overlay(alignment: .bottomLeading) {
-                    if !showsKeyboard, model.statsDisplay != .off {
-                        Isolated {
-                            StatsOverlay(values: statsValues(config: config), detailed: model.statsDisplay == .detailed)
-                        }
-                        .padding()
-                        .allowsHitTesting(false)
-                    }
-                }
-                .overlay(alignment: .bottom) {
+            ArrangementView {
+                ZStack(alignment: .bottom) {
+                    Color.clear.allowsHitTesting(false)
                     if showsKeyboard {
                         InputDeckView(isEnabled: model.canControl, onInput: model.send)
                             .transition(.move(edge: .bottom))
                     }
                 }
                 .animation(.snappy, value: showsKeyboard)
-                .navigationTitle(agentName)
-                .navigationBarTitleDisplayMode(.inline)
-                .toolbarBackground(.hidden, for: .navigationBar)
-                .toolbar { sessionToolbar }
-                .onChange(of: showsKeyboard) { _, shown in
-                    if !shown { model.send(.releaseAll) }
-                }
-                .sheet(isPresented: $showsTuning) {
-                    TrackpadTuningView(configuration: Binding(
-                        get: { model.trackpadConfiguration },
-                        set: { model.trackpadConfiguration = $0 }))
-                    .presentationDetents([.medium, .large])
-                }
+            } secondary: {
+                screen(config: config)
+            }
+            .arrangementViewStyle(.overlay)
+            .background(.black, ignoresSafeAreaEdges: .all)
+            .navigationTitle(agentName)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbarBackground(.hidden, for: .navigationBar)
+            .toolbar { sessionToolbar }
+            .onChange(of: showsKeyboard) { _, shown in
+                if !shown { model.send(.releaseAll) }
+            }
+            .sheet(isPresented: $showsTuning) {
+                TrackpadTuningView(configuration: Binding(
+                    get: { model.trackpadConfiguration },
+                    set: { model.trackpadConfiguration = $0 }))
+                .presentationDetents([.medium, .large])
+            }
         }
+    }
+
+    private func screen(config: VideoConfig) -> some View {
+        RemoteScreenView(model: model, capturesKeyboard: !showsTuning)
+            .ignoresSafeArea()
+            // Each overlay reads its fast-changing state inside `Isolated`, so a stats tick or input-status
+            // change re-renders only that overlay, not this view and its toolbar: an open menu would
+            // otherwise be rebuilt every second and flicker.
+            .overlay(alignment: .top) { Isolated {
+                if let badge = model.badge {
+                    Label(badge, systemImage: "arrow.triangle.2.circlepath")
+                        .font(.footnote.bold())
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(.thinMaterial, in: .capsule)
+                        .padding(.top, 4)
+                        .allowsHitTesting(false)
+                        .symbolEffect(.rotate, options: .repeat(.continuous))
+                } else {
+                    inputBanner
+                }
+            } }
+            .overlay(alignment: .bottomLeading) {
+                if !showsKeyboard, model.statsDisplay != .off {
+                    Isolated {
+                        StatsOverlay(values: statsValues(config: config), detailed: model.statsDisplay == .detailed)
+                    }
+                    .padding()
+                    .allowsHitTesting(false)
+                }
+            }
     }
 
     @ToolbarContentBuilder
