@@ -167,17 +167,3 @@ struct Isolated<Content: View>: View {
 
     var body: some View { content() }
 }
-
-/// The overlay at the bottom of the session: the on-screen keyboard on a material. M5 adds a trackpad under it.
-struct InputDeckView: View {
-    let isEnabled: Bool
-    let onInput: (InputEvent) -> Void
-
-    var body: some View {
-        RemoteKeyboardView(isEnabled: isEnabled, onInput: onInput)
-            .padding(.horizontal, 4)
-            .padding(.top, 6)
-            .padding(.bottom, 2)
-            .background(.ultraThinMaterial)
-    }
-}

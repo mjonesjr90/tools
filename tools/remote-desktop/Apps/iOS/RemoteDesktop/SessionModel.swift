@@ -584,11 +584,21 @@ final class SessionModel {
         return CGPoint(x: rect.minX + CGFloat(cursor.x) * rect.width, y: rect.minY + CGFloat(cursor.y) * rect.height)
     }
 
-    /// Follow the pointer only where it moves on its own: trackpad mode, zoomed in, streaming.
+    /// The input deck shows a trackpad (M5-DESIGN §3.3): the pointer moves on its own whatever the input mode.
+    @ObservationIgnored private var deckHasTrackpad = false
+
+    func setDeckHasTrackpad(_ hasTrackpad: Bool) {
+        guard hasTrackpad != deckHasTrackpad else { return }
+        deckHasTrackpad = hasTrackpad
+        updateFollowing()
+    }
+
+    /// Follow the pointer only where it moves on its own: trackpad mode or a trackpad in the deck, zoomed in,
+    /// streaming.
     private func updateFollowing() {
         var streaming = false
         if case .streaming = phase { streaming = true }
-        followTicker.isRunning = streaming && inputMode == .trackpad && isZoomed
+        followTicker.isRunning = streaming && (inputMode == .trackpad || deckHasTrackpad) && isZoomed
     }
 
     private func followCursor() {

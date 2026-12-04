@@ -1,3 +1,4 @@
+import RDInput
 import RDProtocol
 import RDSession
 import SwiftUI
@@ -7,8 +8,12 @@ struct SessionView: View {
     let model: SessionModel
     let reconnect: () -> Void
     let close: () -> Void
-    @State private var showsKeyboard = false
+    @State private var keyboardToggled = false
     @State private var showsTuning = false
+    /// What the deck shows, as it reported it.
+    @State private var deckLayout = DeckLayout.hidden
+    /// The iPhone Duo folded like a laptop (`DeckLayout.isLaptop`).
+    @State private var isLaptop = false
 
     var body: some View {
         if let stream = model.shownStream {
@@ -24,16 +29,13 @@ struct SessionView: View {
     private func streaming(agentName: String, config: VideoConfig) -> some View {
         NavigationStack {
             ArrangementView {
-                ZStack(alignment: .bottom) {
-                    Color.clear.allowsHitTesting(false)
-                    if showsKeyboard {
-                        InputDeckView(isEnabled: model.canControl, onInput: model.send)
-                            .transition(.move(edge: .bottom))
-                    }
+                InputDeckView(model: model, keyboardToggled: $keyboardToggled) { layout, laptop in
+                    if layout != deckLayout { deckLayout = layout }
+                    if laptop != isLaptop { isLaptop = laptop }
                 }
-                .animation(.snappy, value: showsKeyboard)
             } secondary: {
-                RemoteScreenView(model: model, config: config, capturesKeyboard: !showsTuning, hidesStats: showsKeyboard)
+                RemoteScreenView(model: model, config: config, capturesKeyboard: !showsTuning,
+                                 hidesStats: deckLayout.kind == .overlay)
             }
             .arrangementViewStyle(.overlay)
             .background(.black, ignoresSafeAreaEdges: .all)
@@ -41,9 +43,6 @@ struct SessionView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbarBackground(.hidden, for: .navigationBar)
             .toolbar { sessionToolbar }
-            .onChange(of: showsKeyboard) { _, shown in
-                if !shown { model.send(.releaseAll) }
-            }
             .sheet(isPresented: $showsTuning) {
                 TrackpadTuningView(configuration: Binding(
                     get: { model.trackpadConfiguration },
@@ -76,9 +75,9 @@ struct SessionView: View {
                 }
                 .pickerStyle(.menu)
             }
-            Button(showsKeyboard ? "Hide Keyboard" : "Show Keyboard",
-                   systemImage: showsKeyboard ? "keyboard.chevron.compact.down" : "keyboard") {
-                showsKeyboard.toggle()
+            Button(deckLayout.showsKeyboard ? "Hide Keyboard" : "Show Keyboard",
+                   systemImage: deckLayout.showsKeyboard ? "keyboard.chevron.compact.down" : "keyboard") {
+                keyboardToggled.toggle()
             }
             ShortcutsMenu(onInput: model.send)
                 .disabled(!model.canControl)
