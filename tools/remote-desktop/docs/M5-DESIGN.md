@@ -277,6 +277,16 @@ Recommendation first in each.
    recommended, nothing is covered; (b) under the bar as M4 does today: 466 × 303 and 678 × 440, with the buttons
    and the camera over the picture's edge.
 
+### Owner answers (2026-12-04)
+
+| # | Answer |
+|---|---|
+| 1 | **Laptop pose: hide the bars and add our own control row** (option B, chosen from to-scale mockups of all three). The picture is 669×418 pt, and a thin custom row of Disconnect, keyboard, shortcuts and input mode sits in the leftover strip of the top half. This differs from the recommendation; the flat, book and outer-display poses keep the system toolbar. |
+| 2 | Raise the deployment target to **iOS 27.1**. |
+| 3 | The screen half keeps the chosen input mode when folded. The owner's condition: **the deck's trackpad acts as a true laptop trackpad**, moving the pointer as a laptop's would, whatever mode the screen half is in. |
+| 4 | **Outer display: picture beside the vertical bar** (382×248 pt in portrait). |
+| 5 | **Add three-finger swipes** (Mission Control, switching spaces) **and tap-and-a-half drag in M5**, in the deck trackpad and the flat overlay trackpad alike. |
+
 ## 6. What was verified, and how
 
 **Read in the Xcode 27.2 iOS SDK** (all `anyAppleOS 27.1` / `ios(27.1)` unless noted): `ArrangementView(primary:secondary:)`,
