@@ -199,7 +199,7 @@ Each milestone ends with something usable you can try on your own devices.
 | **Secure input fields** (password boxes) may block or alter injected keys. | Try CGEvent typing into a password field and into the lock screen. |
 | **QUIC on iOS through the Tailscale VPN** (MTU 1280, datagram support). | A minimal echo app that measures RTT and throughput over the tailnet on cellular. |
 | **DERP relay bandwidth** too low for video. | Force a relayed path (`tailscale ping` shows the path) and measure the bitrate you get. |
-| **iOS clipboard paste prompts** are annoying. | Confirm whether the on-foreground sync triggers a prompt every time, and pick the UX. |
+| **iOS clipboard paste prompts** are annoying. | Done in M7: the panel's system Paste button sends without a prompt; the automatic send prompts unless *Paste from Other Apps* is *Allow* (M7-DESIGN §2.1). |
 
 ## 7. Tooling and testing
 
@@ -233,3 +233,6 @@ Each milestone ends with something usable you can try on your own devices.
 | 2026-12-04 | M5: laptop pose hides the system bars and draws its own control row; iOS 27.1 minimum; the deck trackpad is always a trackpad; outer display keeps the picture beside the toolbar; three-finger swipes sent as Mission Control key chords | See [M5-DESIGN.md](M5-DESIGN.md) §5 for the owner's answers. No wire or agent change. The laptop picture is 646 × 419.5 pt for a 3024 × 1964 Mac (669 × 418 only at 16 : 10) |
 | 2026-12-04 | M5 done | iPhone Duo simulator in all six poses (layout, video box per pose, keyboard toggle across folds), then the owner's iPhone Duo from TestFlight build 202612040248 |
 | 2026-12-04 | M7 (clipboard) is done before M6 (multi-monitor) | The owner's decision. The milestone numbers keep their meaning; only the order changes. Clipboard does not need the display list. See [M7-DESIGN.md](M7-DESIGN.md) |
+| 2026-12-04 | M7: the system Paste button sends on demand, automatic send on return is opt-in; nothing sent at connect, plus Get Mac Clipboard; concealed items stay on the Mac (agent switch); images 8 MiB on Wi-Fi, 1 MiB on cellular, text only in Low Data Mode; our writes stay local | See [M7-DESIGN.md](M7-DESIGN.md) §7 for the owner's answers. Additive feature `"clipboard"`; protocol version stays 1 |
+| 2026-12-04 | M7: Paste also presses ⌘V on the Mac (a panel switch turns it off) | The owner's device test: a copy that only reached the Mac's clipboard looked like nothing happened |
+| 2026-12-04 | M7 done | Simulator, agent self-test (`CLIPBOARD RESULT pass checks=11/11`), then the owner's iPhone Duo both ways from TestFlight build 202612041320 |

@@ -1,6 +1,6 @@
 # M7 design: Clipboard
 
-Status: proposed (2026-12-04). Scope: milestone M7 of [PLAN.md](PLAN.md) (the clipboard lines of §2.2, §2.3 and
+Status: done (2026-12-04). Scope: milestone M7 of [PLAN.md](PLAN.md) (the clipboard lines of §2.2, §2.3 and
 §2.4, §4 item 5, and the paste-prompt row of §6). **Done before M6**: the owner swapped the order (PLAN §8), and
 nothing here needs the display list. Builds on [M4-DESIGN.md](M4-DESIGN.md) §2 (additive wire changes, feature
 strings, `ClientStats.network`) and §13 R1 (guarded agent updates), and on [M5-DESIGN.md](M5-DESIGN.md) §3.4 (the
@@ -601,3 +601,6 @@ Changes:
 - The popover now has a solid background. iOS seems to distrust the Paste button on see-through glass and falls
   back to the prompt. This is not confirmed on a device yet. If the prompt stays, *Settings › Remote Desktop ›
   Paste from Other Apps › Allow* removes it.
+
+**Device test, round 2 (owner).** Build 202612041320: Mac → phone and phone → Mac both work; Paste lands at the
+Mac's cursor. M7 is done.
