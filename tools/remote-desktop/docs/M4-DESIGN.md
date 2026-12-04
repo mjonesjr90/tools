@@ -1058,5 +1058,7 @@ healthy link and a mostly still screen that stayed at 0.4–0.54 Mbit/s and half
   the rate grow (test `aStarvingEncoderCannotKeepTheRateAtTheFloor`). In the trace they were a symptom.
 - On the trace (`afterAnOutageTheRateComesBackInSeconds`, `anOutageIsNotCapacity`): the scale never leaves 1;
   the target passes 1.7 Mbit/s 8 s after the last stalled second and is back at its old 2.9 Mbit/s 2 s later.
-- The HEVC loopback test's viewer now waits 8 s for a late frame: it timed out once in about 30 full runs
-  when the machine stalled for longer than the reorder buffer's 500 ms.
+- The HEVC loopback test timed out about once in 30 full runs. Its burst of 40 frames fills the gate, which is
+  overuse; with the tests' shortened timers a stalled machine let the controller reach the floor and step the
+  resolution, and the restart lost the frames not yet emitted. The test now runs the controller's real timers
+  (and its viewer waits 8 s for a late frame).

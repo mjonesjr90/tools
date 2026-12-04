@@ -402,12 +402,17 @@ import Testing
         let identity = try Fixture.identity()
         let quic = ThrottledTransport(QUICTransport(tls: .insecure(identity: identity)), link: .goodCellular)
         let source = FakeVideoSource()
-        let harness = try await Harness.start(
-            listenOn: quic, configuration: Self.agent(.adaptive(), codecs: ["hevc", "h264"]), source: source)
+        // The controller's real timers, not the shortened ones: the burst below fills the gate
+        // (the test retries each refused frame), which is overuse, and with the short timers a
+        // machine that stalls for a second lets the controller reach the floor and step the
+        // resolution, which restarts the stream and loses the frames still to be emitted.
+        var configuration = Self.agent(.adaptive(), codecs: ["hevc", "h264"])
+        configuration.rateControl.tuning = RateController.Tuning()
+        let harness = try await Harness.start(listenOn: quic, configuration: configuration, source: source)
         let request = StartVideo(codec: "hevc", maxWidth: width, maxHeight: height, fps: 30)
         var patient = Samples.client(hello: Self.m4Hello, video: request)
         // All 40 frames are wanted: a machine that stalls for half a second (the tests run in
-        // parallel) must not make the viewer give up on one that is merely late.
+        // parallel) must not make the viewer give up on one that is merely late either.
         patient.reorder = .init(maxHeld: 64, maxWait: .seconds(8))
         let client = ClientSession(
             transport: QUICTransport(tls: .insecure()), endpoint: harness.endpoint, configuration: patient)
