@@ -1006,3 +1006,10 @@ archive changes; they are not part of these steps.
 - `StatsOverlay.swift`: compact `HEVC · 60 fps · 3.1 Mbit/s · 38 ms · direct`. Detailed adds the size (and native size, scale step), target / sent / received Mbit/s, RTT (ours, QUIC's, send delay), drops, refused frames, network, rate state and reason, the connect timeline (connected / established / configured / first frame, ms) and the input line. Off / Compact / Detailed is in the session's Input Mode menu, persisted as `rd.statsDisplay` (default Compact).
 - fps and Mbit/s in the compact line are **measured on the phone** (displayed frames, received bytes, from successive `ClientStats`), so an M3 agent shows the same numbers; the path and rate state need `agentStats`.
 - Untested until the device: HEVC decode and the R4 fallback on hardware; the overlay with a live `agentStats`. Checked: build, the hosts screen in the Simulator, the overlay's previews (M4 and M3 agent).
+
+**Step 15 (iOS: scaling).**
+- The first request is `VideoSizePolicy.box` for the screen's bounds × `nativeScale`, without the native size: the view's pixels, long side first, as M3 asked. After the first `videoConfig` (and 400 ms after any change of the view's size) the box becomes the picture (§6).
+- A new box is sent only when it would change the picture: the app works out the agent's fit (same arithmetic as `ScreenVideoSource.fit`) for the old and the new box and skips the restart when both give the same size. Landscape on the 18 Pro Max: 2868 × 1320 and 2034 × 1320 both give 2032 × 1320, so nothing is sent. In portrait the first stream is re-requested once, from 2032 × 1320 down to 1320 × 858 (a keyframe; capture stays warm).
+- An M3 agent sends no native size, so its box stays the long-side-first view box and never changes on rotation; it gets exactly the M3 request.
+- `VideoDisplayView` frames the layer to `pictureRect` rounded to device pixels (`displayScale`) and clips; `.resizeAspect` stays for the moment between a new config and its first frame.
+- Untested until the device: that the unzoomed picture is really 1:1 (no resampling) and the restart on rotation. Checked: build and the arithmetic above.

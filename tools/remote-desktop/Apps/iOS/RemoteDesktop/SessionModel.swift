@@ -43,7 +43,7 @@ final class SessionModel {
     /// Set when the Mac could not start video; the session stays connected so Retry needs no reconnect.
     private(set) var videoFailed: VideoFailed?
     /// Maps view points on the picture to normalized Mac display coordinates (direct touch, M4 cursor).
-    private(set) var viewport = ViewportMapping(videoSize: CGSize(width: 16, height: 10), viewSize: CGSize(width: 16, height: 10))
+    private(set) var viewport = ViewportMapping(videoSize: CGSize(width: 16, height: 10), viewSize: .zero)
     /// Input events handed to the session. Not observed: it changes at touch rate.
     @ObservationIgnored private(set) var inputEventsSent = 0
     /// For the stats overlay, refreshed with the video stats (1 Hz): wire events sent and how many the Mac
@@ -86,6 +86,8 @@ final class SessionModel {
 
     private var session: ClientSession?
     private var lastVideoRequest: StartVideo?
+    /// The 400 ms wait before the video box follows the view (M4-DESIGN §6).
+    @ObservationIgnored private var videoUpdateTask: Task<Void, Never>?
     private var runTask: Task<Void, Never>?
     /// Set when the app went to the background mid-session, so it reconnects on return.
     private var resumeOnForeground = false
@@ -129,9 +131,11 @@ final class SessionModel {
             appVersion: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0",
             capabilities: Capabilities(videoCodecs: codecs, maxVideoWidth: 3840, maxVideoHeight: 2160, maxFps: fps,
                                       features: [Capabilities.inputFeature, Capabilities.agentStatsFeature]))
-        // Ask for the screen's native pixel size, long side first: the Mac's display is landscape and the
-        // agent fits it inside this box.
-        let (maxWidth, maxHeight) = Self.nativeVideoBox()
+        // The Mac's native size isn't known yet: ask for the view's pixels (the session is full screen), long
+        // side first. Once the first `videoConfig` says what the display is, the box becomes the picture (§6).
+        if !viewport.viewSize.isUsable { viewport.viewSize = Self.screenBounds }
+        let (maxWidth, maxHeight) = VideoSizePolicy.box(
+            viewSize: viewport.viewSize, screenScale: Self.screenScale, zoom: 1, native: nil)
         // An agent from before M4 ignores `codec` and sends H.264; the sink follows whatever arrives.
         let request = StartVideo(codec: codecs[0], maxWidth: maxWidth, maxHeight: maxHeight, fps: fps)
         lastVideoRequest = request
@@ -208,10 +212,56 @@ final class SessionModel {
         inputEventsSent += 1
     }
 
-    /// The size of the view the picture is aspect-fitted into.
+    /// The size of the view the picture is aspect-fitted into. The video box follows 400 ms after it settles.
     func setViewSize(_ size: CGSize) {
-        guard size != viewport.viewSize, size.width > 0, size.height > 0 else { return }
+        guard size != viewport.viewSize, size.isUsable else { return }
         viewport.viewSize = size
+        scheduleVideoUpdate()
+    }
+
+    /// Re-requests video 400 ms after the last call if the box (or anything else in the request) should change.
+    private func scheduleVideoUpdate() {
+        videoUpdateTask?.cancel()
+        videoUpdateTask = Task { [weak self] in
+            do { try await Task.sleep(for: .milliseconds(400)) } catch { return }
+            self?.updateVideoRequest()
+        }
+    }
+
+    /// What `StartVideo` should say now: one video pixel per device pixel of the picture as shown (§6).
+    private func desiredVideoRequest(from base: StartVideo, config: VideoConfig?) -> StartVideo {
+        var request = base
+        let native = config.flatMap { config in
+            config.nativeWidth.flatMap { width in config.nativeHeight.map { (width: width, height: $0) } }
+        }
+        guard viewport.viewSize.isUsable else { return request }
+        let box = VideoSizePolicy.box(viewSize: viewport.viewSize, screenScale: Self.screenScale, zoom: 1, native: native)
+        request.maxWidth = box.maxWidth
+        request.maxHeight = box.maxHeight
+        return request
+    }
+
+    private func updateVideoRequest() {
+        guard let session, let last = lastVideoRequest, case .streaming(_, let config) = phase else { return }
+        let desired = desiredVideoRequest(from: last, config: config)
+        guard desired != last else { return }
+        lastVideoRequest = desired
+        // A box that gives the same picture needs no restart: the agent fits its display into the box.
+        var same = desired
+        (same.maxWidth, same.maxHeight) = (last.maxWidth, last.maxHeight)
+        if same == last, let native = config.nativeWidth, let nativeHeight = config.nativeHeight,
+            Self.fit(native: (native, nativeHeight), box: (desired.maxWidth, desired.maxHeight))
+                == Self.fit(native: (native, nativeHeight), box: (last.maxWidth, last.maxHeight)) {
+            return
+        }
+        log.notice("video box \(desired.maxWidth, privacy: .public)×\(desired.maxHeight, privacy: .public)")
+        Task { await session.requestVideo(desired) }
+    }
+
+    /// What the agent makes of a box: its display's pixels scaled to fit, even sizes (as `ScreenVideoSource.fit`).
+    private static func fit(native: (Int, Int), box: (Int, Int)) -> [Int] {
+        let scale = min(1, Double(box.0) / Double(native.0), Double(box.1) / Double(native.1))
+        return [max(2, Int(Double(native.0) * scale) & ~1), max(2, Int(Double(native.1) * scale) & ~1)]
     }
 
     /// Asks the Mac to start video again after `videoFailed`.
@@ -222,6 +272,7 @@ final class SessionModel {
     }
 
     func disconnect() {
+        videoUpdateTask?.cancel()
         guard let session else { return }
         session.sendInput(.releaseAll)
         self.session = nil
@@ -263,6 +314,8 @@ final class SessionModel {
             phase = .streaming(agentName: ack.agentName, config)
             videoFailed = nil
             viewport.videoSize = CGSize(width: config.width, height: config.height)
+            // The first config says how large the Mac's display is: the box can become the picture.
+            scheduleVideoUpdate()
         case .inputStatus(let status):
             inputStatus = status
             if let ms = status.doubleClickMs, ms > 0 {
@@ -322,10 +375,17 @@ final class SessionModel {
         UserDefaults.standard.set(configuration.naturalScrolling, forKey: "rd.naturalScrolling")
     }
 
-    private static func nativeVideoBox() -> (Int, Int) {
-        let screen = UIApplication.shared.connectedScenes.compactMap { ($0 as? UIWindowScene)?.screen }.first
-        guard let size = screen?.nativeBounds.size, size.width > 0 else { return (1920, 1200) }
-        return (Int(max(size.width, size.height)), Int(min(size.width, size.height)))
+    private static var screen: UIScreen? {
+        UIApplication.shared.connectedScenes.compactMap { ($0 as? UIWindowScene)?.screen }.first
+    }
+
+    /// Device pixels per point (§6: `nativeScale`, which is what the panel really has).
+    private static var screenScale: CGFloat { screen?.nativeScale ?? 3 }
+
+    /// The session view's size before it has laid out: it is full screen.
+    private static var screenBounds: CGSize {
+        let size = screen?.bounds.size ?? .zero
+        return size.isUsable ? size : CGSize(width: 1280, height: 800)
     }
 
     private static func describe(_ reason: SessionEndReason) -> String {
@@ -344,4 +404,8 @@ final class SessionModel {
         case .agentIdentityMismatch: "This is not the Mac you paired with. Nothing was sent to it."
         }
     }
+}
+
+private extension CGSize {
+    var isUsable: Bool { width > 0 && height > 0 && width.isFinite && height.isFinite }
 }

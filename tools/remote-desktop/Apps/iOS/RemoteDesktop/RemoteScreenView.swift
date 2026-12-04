@@ -12,7 +12,7 @@ struct RemoteScreenView: View {
     var body: some View {
         ZStack {
             KeyCaptureView(isEnabled: model.canControl && capturesKeyboard, onInput: model.send)
-            VideoDisplayView(layer: model.displayLayer)
+            VideoDisplayView(layer: model.displayLayer, pictureRect: model.viewport.pictureRect)
             switch model.inputMode {
             case .trackpad:
                 RemoteTrackpadView(configuration: model.trackpadConfiguration, isEnabled: model.canControl,
