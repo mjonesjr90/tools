@@ -332,6 +332,38 @@ import Testing
         await harness.listener.stop()
     }
 
+    @Test func theClientSessionReportsItsNetwork() async throws {
+        // Known before the stream: it travels with the first stats.
+        let memory = InMemoryTransport()
+        let source = FakeVideoSource()
+        let harness = try await Harness.start(
+            listenOn: memory, configuration: Self.agent(.adaptive(startBitrate: 9_000_000)), source: source)
+        let client = ClientSession(
+            transport: memory, endpoint: harness.endpoint,
+            configuration: Samples.client(hello: Self.m4Hello, video: StartVideo(maxWidth: 2400, maxHeight: 1500, fps: 60)))
+        await client.setNetwork("cellular", constrained: false)
+        let run = Task { await client.run() }
+        let agent = try await harness.agent.value
+        try await eventually { await agent.videoRate?.bitrate == 8_000_000 }
+        #expect(await client.videoStats.network == "cellular")
+        #expect(await client.videoStats.constrained == false)
+
+        // A change while streaming is sent at once, not with the next second's stats.
+        await client.setNetwork("cellular", constrained: true)
+        try await eventually { await agent.videoRate == VideoRate(bitrate: 1_500_000, fps: 30, scale: 1) }
+        // Unknown again: the ceilings go, and the same value twice sends nothing new.
+        await client.setNetwork(nil, constrained: false)
+        await client.setNetwork(nil, constrained: false)
+        try await Task.sleep(for: .milliseconds(150))
+        #expect(await agent.videoRate?.bitrate == 1_500_000)
+        #expect(await client.videoStats.network == nil)
+
+        await client.stop()
+        _ = try await within { await run.value }
+        _ = try await within { try await harness.agentResult.value }
+        await harness.listener.stop()
+    }
+
     // MARK: Real QUIC, real encoder
 
     /// HEVC from the hardware encoder, through both sessions over loopback QUIC with adaptive

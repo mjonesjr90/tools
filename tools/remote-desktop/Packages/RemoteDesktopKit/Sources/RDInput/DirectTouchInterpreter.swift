@@ -11,6 +11,7 @@ import RDProtocol
 /// | Long press, then move | Left drag from the press point. |
 /// | Long press, lift | Right click. |
 /// | Two-finger tap / pan | Right click / scroll. |
+/// | Pinch (with `pinchEnabled`) | `TrackpadOutput.pinch`; nothing is sent to the Mac. |
 ///
 /// Same shape as `TrackpadInterpreter`: feed it every touch phase and tick it while `needsTicks`.
 /// Touches that land outside the picture are ignored. Keep `viewport` and `epoch` current.
@@ -39,6 +40,7 @@ public struct DirectTouchInterpreter: Sendable {
     private var longPressDeadline: TimeInterval?
     private var twoFingerTapPossible = false
     private var scroll = ScrollTracker()
+    private var pinch = PinchTracker()
     private var clicks = ClickCounter()
 
     public init(viewport: ViewportMapping = .init(), epoch: UInt8 = 0, configuration: TrackpadConfiguration = .init()) {
@@ -52,6 +54,9 @@ public struct DirectTouchInterpreter: Sendable {
 
     /// True while a drag holds the left button down.
     public var isDragging: Bool { mode == .oneFinger && phase == .dragging }
+
+    /// True while two fingers are pinching.
+    public var isPinching: Bool { pinch.isPinching }
 
     // MARK: Touch phases
 
@@ -77,6 +82,7 @@ public struct DirectTouchInterpreter: Sendable {
             twoFingerTapPossible = true
             anchor = currentCentroid()
             lastPoint = anchor
+            pinch.begin(touches)
         default:
             enterIgnored(time: time, into: &out)
         }
@@ -118,9 +124,20 @@ public struct DirectTouchInterpreter: Sendable {
         case .twoFingers:
             guard touches.count == 2 else { break }
             let now = currentCentroid()
-            if !scroll.isPanning {
+            if pinch.isPinching {
+                pinch.update(touches, into: &out)
+            } else if !scroll.isPanning {
                 if touches.values.contains(where: { $0.maxDistance > configuration.tapSlop }) { twoFingerTapPossible = false }
-                guard hypot(now.x - anchor.x, now.y - anchor.y) > configuration.moveSlop else { break }
+                if configuration.pinchEnabled {
+                    guard let decision = pinch.decision(touches, configuration: configuration) else { break }
+                    twoFingerTapPossible = false
+                    if decision == .pinch {
+                        pinch.startPinching(touches, into: &out)
+                        break
+                    }
+                } else {
+                    guard hypot(now.x - anchor.x, now.y - anchor.y) > configuration.moveSlop else { break }
+                }
                 twoFingerTapPossible = false
                 moveTo(anchor, into: &out)
                 lastPoint = now
@@ -171,7 +188,10 @@ public struct DirectTouchInterpreter: Sendable {
             }
             phase = .pending
         case .twoFingers:
-            if scroll.isPanning {
+            if pinch.isPinching {
+                pinch.end(into: &out)
+                mode = touches.isEmpty ? .idle : .ignored
+            } else if scroll.isPanning {
                 scroll.end(time: time, coast: configuration.momentumEnabled, into: &out)
                 mode = touches.isEmpty ? .idle : .ignored
             } else if touches.isEmpty {
@@ -200,6 +220,7 @@ public struct DirectTouchInterpreter: Sendable {
         var out: [TrackpadOutput] = []
         scroll.end(time: time, coast: false, cancelled: true, into: &out)
         scroll.stopCoasting(into: &out)
+        pinch.end(into: &out)
         if isDragging {
             out.append(.input(.button(.left, down: false, clickCount: 1)))
             out.append(.haptic(.dragEnd))
@@ -267,6 +288,7 @@ public struct DirectTouchInterpreter: Sendable {
 
     private mutating func enterIgnored(time: TimeInterval, into out: inout [TrackpadOutput]) {
         scroll.end(time: time, coast: false, into: &out)
+        pinch.end(into: &out)
         if isDragging {
             out.append(.input(.button(.left, down: false, clickCount: 1)))
             out.append(.haptic(.dragEnd))

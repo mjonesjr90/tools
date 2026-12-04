@@ -142,6 +142,8 @@ public actor ClientSession {
     private var overflowDropped: UInt64 = 0
     private var smoothedLatencyMs: Double?
     private var lastStatsSent: ContinuousClock.Instant?
+    private var network: String?
+    private var constrained: Bool?
 
     private struct InputState {
         var outbox = InputOutbox()
@@ -366,9 +368,27 @@ public actor ClientSession {
         }
     }
 
+    /// Tells the agent what kind of network this device is on (M4): `"wifi"`, `"cellular"`,
+    /// `"wired"`, `"other"`, or `nil` for unknown, and whether Low Data Mode is on. The agent
+    /// lowers its bitrate ceiling on cellular and in Low Data Mode. Travels in `ClientStats`: at
+    /// once while streaming, otherwise with the first stats of the next stream. An agent from
+    /// before M4 ignores it.
+    public func setNetwork(_ network: String?, constrained: Bool) async {
+        guard network != self.network || constrained != self.constrained else { return }
+        self.network = network
+        self.constrained = constrained
+        guard endReason == nil, case .streaming = state else { return }
+        lastStatsSent = .now
+        let stats = videoStats
+        statsContinuation.yield(stats)
+        try? await control?.send(.stats(stats))
+    }
+
     /// The video counters so far.
     public var videoStats: ClientStats {
         var stats = counters
+        stats.network = network
+        stats.constrained = constrained
         stats.framesDropped = reorder.droppedCount + overflowDropped
         stats.latencyMs = smoothedLatencyMs ?? 0
         stats.rttMs = estimator.latest?.smoothedRttMs ?? 0

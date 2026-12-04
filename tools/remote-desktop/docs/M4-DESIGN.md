@@ -959,3 +959,34 @@ archive changes; they are not part of these steps.
 - `ClientSession.cursor` is the predicted position whenever there has been a report, local-cursor stream or
   not; the app draws it only while `isCursorLocal`. The predictor is fed in the same lock that numbers the
   events, so a move is never counted twice. The shape cache holds what the agent sent (64 at most).
+
+**Step 13 (client-side pieces for half B).**
+
+- **The iOS app no longer compiles until it handles the two new `TrackpadOutput` cases**: add
+  `case .pinch, .pinchEnded: break` (later: feed `ViewportController`) to the `switch` in `emit` in
+  `Input/DirectTouchView.swift` and `Input/RemoteTrackpadView.swift`. The Mac app is not affected.
+- Pinch recognition is behind `TrackpadConfiguration.pinchEnabled` (**off** by default), so a build that only
+  adds the two cases behaves exactly as before. `pinchDecisionTravel` (10 pt) and `pinchMinChange` (8 %) are
+  configuration too.
+- The decision rule, refined: once a finger has moved 10 pt, it is a **scroll** if the centroid moved at least
+  as much as the distance between the fingers changed; a **pinch** once that distance changed by more than 8 %
+  of itself; otherwise still undecided. With §7's wording two fingers far apart (300 pt) closing slowly were
+  taken for a scroll at the 10 pt mark. The first `pinch` output covers everything since the fingers landed.
+  A pinch ends when either finger lifts; the remaining finger does nothing until it lifts too.
+- `ViewportController.pinch(scale:anchor:translation:)`: `anchor` is where the fingers are now and what was
+  under them before `translation` stays under them; pass the cursor's view point and no translation in trackpad
+  mode. Along an axis where the picture is still smaller than the view it stays centred, so the anchor can
+  drift on that axis at low zoom. `snapZoom` (1.08) is a property.
+- `VideoSizePolicy.box`: with the native size known the box **is the picture** (the display aspect-fitted into
+  the view, × the zoom step, at most native), not "long side first": in portrait that asks for 1320 × 858
+  instead of a landscape screenful. Without the native size it is the view's pixels, long side first, as the
+  M3 app does. Zoom goes to the nearest step (1 below 1.25, 1.5 below 1.75, 2 up to 2); above 2 the box is
+  native. Sizes round up to even.
+- `ReconnectPolicy`: every goodbye from the Mac is final (`replaced` above all: reconnecting would fight this
+  device's own newer connection), as are `protocolError` and unknown reject codes. A local handshake timeout
+  (`rejected(timeout)`) retries like a lost connection. The attempt must start inside the window.
+- `ClientSession.setNetwork` sends a `ClientStats` at once while streaming; before a stream it travels with
+  the first stats (within one timer tick of `videoConfig`). For a ceiling from the very first frame the app
+  also sets `StartVideo.maxBitrate`.
+- `stopVideo`, `agentStats` and the agent's ceilings were already in (steps 1 and 5). `AgentSession` still
+  answers `stopVideo` with a plain `VideoSource.stop()`; warm capture (step 10) needs nothing else from it.
