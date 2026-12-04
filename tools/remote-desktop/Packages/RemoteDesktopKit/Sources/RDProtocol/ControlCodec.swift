@@ -72,6 +72,10 @@ private struct Envelope: Codable {
         case "videoFailed": message = .videoFailed(try body(VideoFailed.self))
         case "stopVideo": message = .stopVideo(try body(StopVideo.self))
         case "agentStats": message = .agentStats(try body(AgentStats.self))
+        case "clipboardPolicy": message = .clipboardPolicy(try body(ClipboardPolicy.self))
+        case "clipboardStatus": message = .clipboardStatus(try body(ClipboardStatus.self))
+        case "clipboardRequest": message = .clipboardRequest(try body(ClipboardRequest.self))
+        case "clipboardAck": message = .clipboardAck(try body(ClipboardAck.self))
         default: message = .unknown(type: type)
         }
     }
@@ -97,6 +101,10 @@ private struct Envelope: Codable {
         case .videoFailed(let body): try put("videoFailed", body)
         case .stopVideo(let body): try put("stopVideo", body)
         case .agentStats(let body): try put("agentStats", body)
+        case .clipboardPolicy(let body): try put("clipboardPolicy", body)
+        case .clipboardStatus(let body): try put("clipboardStatus", body)
+        case .clipboardRequest(let body): try put("clipboardRequest", body)
+        case .clipboardAck(let body): try put("clipboardAck", body)
         case .unknown(let type):
             throw EncodingError.invalidValue(
                 type, .init(codingPath: [], debugDescription: "unknown control messages are decode-only"))
