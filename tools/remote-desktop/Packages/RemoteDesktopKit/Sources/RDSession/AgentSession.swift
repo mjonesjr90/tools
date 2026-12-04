@@ -151,11 +151,14 @@ public actor AgentSession {
     ///   - inputSink: Where the viewer's input is posted. `nil` makes the session view-only: the
     ///     `"input"` feature is not advertised and an input stream is ignored. With a sink, the
     ///     feature is advertised whatever `configuration.capabilities.features` says.
+    ///   - cursorShapes: Which pointer the Mac shows, for a viewer that draws the pointer itself.
+    ///     The `"cursor"` feature is advertised exactly when this and `inputSink` are given
+    ///     (positions and shapes travel on the input stream), whatever the configuration says.
     ///   - isBusy: Asked when a hello arrives; return true to refuse with `busy` (single-viewer rule).
     ///   - now: The agent clock in microseconds, the same clock that stamps captured frames.
     public init(
         connection: any TransportConnection, configuration: Configuration, source: (any VideoSource)? = nil,
-        inputSink: (any InputSink)? = nil,
+        inputSink: (any InputSink)? = nil, cursorShapes: (any CursorShapeSource)? = nil,
         isBusy: @escaping @Sendable () -> Bool = { false },
         now: @escaping @Sendable () -> UInt64 = { MediaTimestamp.hostNow.microseconds }
     ) {
@@ -163,14 +166,16 @@ public actor AgentSession {
         self.configuration = configuration
         self.source = source
         self.inputSink = inputSink
-        inputReceiver = inputSink.map { InputReceiver(sink: $0, watchdogTimeout: configuration.inputWatchdogTimeout) }
+        inputReceiver = inputSink.map {
+            InputReceiver(sink: $0, cursorShapes: cursorShapes, watchdogTimeout: configuration.inputWatchdogTimeout)
+        }
         self.isBusy = isBusy
         self.now = now
         var capabilities = configuration.capabilities
         capabilities.features.removeAll { $0 == Capabilities.inputFeature }
         if inputSink != nil { capabilities.features.append(Capabilities.inputFeature) }
-        // No pointer shapes can be sent yet (step 11), so no viewer may be told to draw its own.
         capabilities.features.removeAll { $0 == Capabilities.cursorFeature }
+        if inputSink != nil, cursorShapes != nil { capabilities.features.append(Capabilities.cursorFeature) }
         // `stopVideo` is handled here, whatever the source is.
         capabilities.features.removeAll { $0 == Capabilities.stopVideoFeature }
         capabilities.features.append(Capabilities.stopVideoFeature)
@@ -317,6 +322,7 @@ public actor AgentSession {
         for case .established(let hello, _) in actions
         where inputSink != nil && hello.capabilities.features.contains(Capabilities.inputFeature) {
             inputNegotiated = true
+            inputReceiver?.setSendsShapes(hello.capabilities.features.contains(Capabilities.cursorFeature))
         }
         for case .established(let hello, _) in actions {
             // Also before the ack goes out: a pipelined `startVideo` is negotiated against this hello.
@@ -372,6 +378,7 @@ public actor AgentSession {
                 // A `stopVideo` arrived while this task had a start in flight, or before it got to run.
                 stopAfterStart = false
                 videoTask?.cancel()
+                inputReceiver?.videoStopped()
                 await source?.stop()
             } else {
                 break
@@ -389,6 +396,7 @@ public actor AgentSession {
             return
         }
         videoTask?.cancel()
+        inputReceiver?.videoStopped()
         await source?.stop()
     }
 
@@ -438,7 +446,9 @@ public actor AgentSession {
             // The viewer sent `stopVideo` while capture was starting; `runStarts` stops the source.
             if case .ready = handshake.state { return }
             // The configuration goes out before the first frame it describes.
-            inputReceiver?.setVideo(displayID: video.config.displayID, epoch: video.config.epoch)
+            inputReceiver?.setVideo(
+                displayID: video.config.displayID, epoch: video.config.epoch,
+                cursorLocal: video.config.cursor == StartVideo.cursorLocal)
             if let old = self.gate { earlierGates.add(old.counters) }
             self.gate = gate
             await perform(handshake.videoStarted(video.config))
@@ -469,8 +479,9 @@ public actor AgentSession {
         let agent = handshake.configuration.capabilities
         request.codec = negotiateCodec(
             requested: request.codec, client: client?.capabilities.videoCodecs ?? [], agent: agent.videoCodecs)
+        // The viewer needs the input stream too: that is where positions and shapes arrive.
         let bothDrawCursors =
-            agent.features.contains(Capabilities.cursorFeature)
+            inputNegotiated && agent.features.contains(Capabilities.cursorFeature)
             && client?.capabilities.features.contains(Capabilities.cursorFeature) == true
         // `nil` is "in the video", as for every request before M4.
         request.cursor = request.cursor == StartVideo.cursorLocal && bothDrawCursors ? StartVideo.cursorLocal : nil

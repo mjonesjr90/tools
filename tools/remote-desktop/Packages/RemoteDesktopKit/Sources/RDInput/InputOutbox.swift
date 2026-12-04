@@ -14,6 +14,8 @@ public struct InputOutbox: Sendable {
 
     public var isEmpty: Bool { pending.isEmpty }
     public var count: Int { pending.count }
+    /// What is waiting, in order, not numbered yet. For `CursorPredictor.position(adding:)`.
+    public var waiting: [InputEvent] { pending }
 
     public mutating func enqueue(_ event: InputEvent) {
         if let last = pending.last, let merged = Self.merge(last, event) {

@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 import RDInput
 import RDMedia
@@ -146,8 +147,13 @@ public actor ClientSession {
         var outbox = InputOutbox()
         /// False until the input stream is open, and again once it has failed: events are dropped.
         var isOpen = false
+        var predictor = CursorPredictor()
+        var shapes: [UInt16: CursorShape] = [:]
+        var cursorLocal = false
     }
     private let input = Mutex(InputState())
+    /// More pointer images than an agent keeps IDs for; reaching it empties the cache.
+    private static let maxCursorShapes = 64
     /// Wakes the input sender. One pending wake-up is enough, however many events are waiting.
     private let inputSignal: AsyncStream<Void>
     private let inputSignalContinuation: AsyncStream<Void>.Continuation
@@ -289,6 +295,47 @@ public actor ClientSession {
     /// sent so far has been applied by the agent once this is false and a `CursorReport.ackSeq`
     /// has reached `inputSeq`.
     public nonisolated var hasPendingInput: Bool { input.withLock { !$0.outbox.isEmpty } }
+
+    // MARK: Local cursor (M4)
+
+    /// Where to draw the Mac's pointer when the stream has none in it.
+    public struct CursorState: Sendable, Equatable {
+        /// Normalized 0…1 over the streamed display.
+        public var x: Double
+        public var y: Double
+        /// The Mac's pointer is on the streamed display, as of the agent's last report.
+        public var visible: Bool
+        /// Look the image up with `cursorShape(_:)`. 0, or an ID without a shape: draw the arrow.
+        public var shapeID: UInt16
+
+        public init(x: Double, y: Double, visible: Bool, shapeID: UInt16) {
+            self.x = x
+            self.y = y
+            self.visible = visible
+            self.shapeID = shapeID
+        }
+    }
+
+    /// The pointer's position **predicted** from the agent's last report and every move sent or
+    /// queued since (`CursorPredictor`), so it follows the finger without waiting for a round
+    /// trip. `nil` before the agent's first report and while the pointer is on another display.
+    /// Cheap and lock-protected: read it once per display frame.
+    public nonisolated var cursor: CursorState? {
+        input.withLock { state in
+            guard let position = state.predictor.position(adding: state.outbox.waiting) else { return nil }
+            return CursorState(
+                x: position.x, y: position.y, visible: state.predictor.isVisible, shapeID: state.predictor.shapeID)
+        }
+    }
+
+    /// A pointer image the agent has sent in this session.
+    public nonisolated func cursorShape(_ id: UInt16) -> CursorShape? {
+        input.withLock { $0.shapes[id] }
+    }
+
+    /// The current stream has no pointer in it (`VideoConfig.cursor == "local"`): draw `cursor`.
+    /// False while no video is streaming.
+    public nonisolated var isCursorLocal: Bool { input.withLock { $0.cursorLocal } }
 
     /// Asks for video, or changes the request, on an established session.
     public func requestVideo(_ request: StartVideo) async {
@@ -453,20 +500,36 @@ public actor ClientSession {
         guard let stream = try? await connection.openStream(.input, direction: .bidirectional) else { return }
         input.withLock { $0.isOpen = true }
         let events = eventContinuation
-        let reader = Task {
-            var decoder = FrameDecoder(maxPayloadSize: InputCodec.maxPayloadSize)
-            while let chunk = try? await stream.receive(atMost: 16 * 1024) {
+        let reader = Task { [self] in
+            // Large enough for a pointer image.
+            var decoder = FrameDecoder(maxPayloadSize: InputCodec.maxAgentPayloadSize)
+            while let chunk = try? await stream.receive(atMost: 64 * 1024) {
                 guard let frames = try? decoder.append(chunk.data) else { return }
-                // Only the newest report in a batch matters.
-                if let report = frames.reversed().lazy.compactMap({ try? InputCodec.decodeReport($0) }).first {
-                    events.yield(.cursor(report))
+                // A shape comes before the first report that names it. Only the newest report
+                // in a batch matters.
+                let shapes = frames.compactMap { try? InputCodec.decodeShape($0) }
+                let report = frames.reversed().lazy.compactMap({ try? InputCodec.decodeReport($0) }).first
+                if !shapes.isEmpty || report != nil {
+                    input.withLock { state in
+                        for shape in shapes {
+                            if state.shapes.count >= Self.maxCursorShapes, state.shapes[shape.id] == nil { state.shapes.removeAll() }
+                            state.shapes[shape.id] = shape
+                        }
+                        if let report { state.predictor.received(report) }
+                    }
                 }
+                if let report { events.yield(.cursor(report)) }
                 if chunk.endOfStream { return }
             }
         }
         for await _ in inputSignal {
             // Everything that piled up while the previous send was in flight goes out as one write.
-            let batch = input.withLock { $0.outbox.drain() }
+            let batch = input.withLock { state in
+                // Numbered and handed to the predictor in one step: `cursor` never counts a move twice.
+                let batch = state.outbox.drain()
+                for item in batch { state.predictor.sent(seq: item.seq, item.event) }
+                return batch
+            }
             guard !batch.isEmpty else { continue }
             var data = Data()
             for item in batch { data.append(contentsOf: InputCodec.encode(item.event, seq: item.seq).encoded()) }
@@ -479,6 +542,7 @@ public actor ClientSession {
         input.withLock {
             $0.isOpen = false
             $0.outbox.removeAll()
+            $0.predictor.reset()
         }
         reader.cancel()
     }
@@ -591,6 +655,18 @@ public actor ClientSession {
     private func setState(_ newState: State) {
         guard newState != state else { return }
         state = newState
+        input.withLock { input in
+            if case .streaming(_, let config) = newState {
+                input.cursorLocal = config.cursor == StartVideo.cursorLocal
+                if let width = config.displayWidthPoints, let height = config.displayHeightPoints {
+                    input.predictor.setDisplay(pointSize: CGSize(width: width, height: height))
+                } else {
+                    input.predictor.setDisplay(pointSize: nil)
+                }
+            } else {
+                input.cursorLocal = false
+            }
+        }
         eventContinuation.yield(.state(newState))
     }
 

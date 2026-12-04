@@ -938,3 +938,24 @@ archive changes; they are not part of these steps.
   corrects it, and the controller then climbs by probing.
 - A path through a peer relay (`PeerRelay`) has a `CurAddr` and counts as direct.
 - `TailscaleCLI.path(of:)` runs one uncached `status --json` (2 s timeout, like the other calls).
+
+**Step 11 (local cursor, package).**
+
+- `AgentSession.init(…, cursorShapes:)`. `"cursor"` is advertised exactly when a shape source **and** an input
+  sink are given (positions and shapes travel on the input stream); the step 5 stripping is gone. A stream is
+  local-cursor only if the viewer also negotiated the input stream.
+- Shapes are sent **only to a viewer that lists `"cursor"`**: an M3 viewer reads the input stream with a 1 KiB
+  frame limit and would drop the stream on a shape. The shape source is asked only while a local-cursor stream
+  runs (not after `stopVideo`), at 30 Hz (`InputReceiver.localCursorInterval`) and on every report.
+- IDs are 1…32, one per table slot; a 33rd image takes the slot of the one not seen for the longest time and
+  is sent under its ID. A shape and the report that names it leave in one write, shape first. An image that
+  does not encode (over 64 KiB, empty) gives `shapeID` 0.
+- `CursorImage` is `Hashable`; a source must return the same bytes for the same cursor, or every poll sends it.
+- `CursorPredictor`: `sent` and `received` take the time (`at:`, default now) so the 1 s staleness rule stays
+  pure; `position(adding:)` applies the events still merging in the outbox (`InputOutbox.waiting`);
+  `setDisplay(pointSize: nil)` (an agent that does not send the display's point size) makes relative moves
+  unpredictable, so the position follows reports and touches. Each relative move is clamped to the display,
+  as the Mac does. Extra: `reset()`, `pendingCount`.
+- `ClientSession.cursor` is the predicted position whenever there has been a report, local-cursor stream or
+  not; the app draws it only while `isCursorLocal`. The predictor is fed in the same lock that numbers the
+  events, so a move is never counted twice. The shape cache holds what the agent sent (64 at most).
