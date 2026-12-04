@@ -487,7 +487,15 @@ Recommendation first in each.
 
 ### Owner answers
 
-*(Pending.)*
+2026-12-04, all five as recommended:
+
+| # | Answer |
+|---|---|
+| 1 | Phone → Mac: the system **Paste** button in a clipboard panel; *send automatically on return* is an opt-in setting. |
+| 2 | Nothing is sent at connect; only copies made during the session, plus **Get Mac Clipboard**. |
+| 3 | Concealed (password-manager) items stay on the Mac; an agent-menu switch includes them. |
+| 4 | Images up to 8 MiB on Wi-Fi and 1 MiB on cellular (a setting); text only in Low Data Mode. |
+| 5 | Our writes stay local: no Universal Clipboard re-broadcast. |
 
 ## 8. What was verified, and how
 
@@ -554,4 +562,31 @@ configuration values, Q5 lives in the apps): the wire format and the types do no
 
 ## 11. Implementation notes and deviations
 
-*(Filled in as steps land, as in M5 §9.)*
+**Steps 1–3 (package).** As §3–4.
+
+**Step 4 (Mac agent).**
+
+- `-rd.clipboard off` (or `rd.clipboard` = NO) only turns **Share Clipboard** off at launch; the feature is
+  still advertised, so a phone sees status `off`.
+- **Include Private Items** (`rd.clipboardPrivate`, off by default) covers concealed, transient and
+  auto-generated items; Handoff placeholders and files are always skipped.
+- JPEG on the Mac pasteboard is read as is when there is no PNG or TIFF.
+- A nil read reports `denied` until the change count moves.
+- The self-test lives in `ClipboardSelfTest.swift`: two private named pasteboards over port 7303, eleven checks,
+  `CLIPBOARD RESULT pass checks=11/11`. It runs after `-rd.selfTest`'s video RESULT, or alone with
+  `-rd.clipboardSelfTest YES`. The deploy script does not gate on it yet.
+- The macOS blocking line is checked once a second, only while a viewer is connected.
+
+**Steps 5–7 (iOS).**
+
+- The session's clipboard state is in `SessionClipboard.swift`, not `SessionModel.swift`.
+- The "new clipboard" dot is the button switching from `clipboard` to `clipboard.fill`: an image-only toolbar
+  item and the control row have no room for a badge.
+- The cellular image setting offers No Images, 1 MB (default) and 8 MB.
+- The first-time *Allow Paste* note is an alert on the hosts screen with a Settings button, not part of the panel.
+
+**Simulator and this Mac.** On the iPhone Duo simulator the panel opens from the toolbar and from the laptop
+row; the Paste button inside the popover pastes with no prompt (the demo session counts it). The agent was
+deployed with `scripts/deploy-agent.sh`: video self-test and `CLIPBOARD RESULT pass checks=11/11`. One full
+`swift test` run under load failed `ClipboardSessionTests.privateAndEmptyCopiesStayOnTheMac` with `.timedOut`;
+it passes alone and on reruns (watch on CI).
