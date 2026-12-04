@@ -3,7 +3,7 @@
 Control a MacBook Pro from an iPhone, iPhone Duo or iPad from anywhere, over [Tailscale](https://tailscale.com).
 On iPhone Duo, partially folding it like a laptop turns the bottom half into a keyboard and trackpad.
 
-**Status:** M4 (feels native) done: the Mac's screen streams to the iPhone over Tailscale in HEVC at a bitrate that adapts to the link, and the phone draws the Mac's pointer locally, zooms with a pinch, and reconnects by itself. The phone controls the Mac as a trackpad, by direct touch, and with an on-screen or hardware keyboard. Only devices paired by QR code can connect, and only over Tailscale. See [docs/PLAN.md](docs/PLAN.md) for the full plan, architecture, and milestones.
+**Status:** M5 (iPhone Duo laptop mode) done: the Mac's screen streams to the iPhone over Tailscale in HEVC at a bitrate that adapts to the link, and the phone draws the Mac's pointer locally, zooms with a pinch, and reconnects by itself. The phone controls the Mac as a trackpad, by direct touch, and with an on-screen or hardware keyboard. On the iPhone Duo, folded like a laptop, the Mac is on the top half and a keyboard and trackpad are on the bottom half. Only devices paired by QR code can connect, and only over Tailscale. See [docs/PLAN.md](docs/PLAN.md) for the full plan, architecture, and milestones.
 
 ## Layout
 
@@ -100,6 +100,23 @@ Both apps sign automatically with team `DS9LN4472U`. Bundle IDs: `com.malcomjone
   double-tap to lock it, or hold it while pressing another key. A hardware keyboard works directly; chords iOS keeps
   for itself (⌘⇥, ⌘Space…) are in the toolbar's **Shortcuts** menu.
 - **Allow Control** in the agent's menu switches the Mac to view-only without disconnecting.
+
+- **Three-finger swipes** on any trackpad: up for Mission Control, down for App Exposé, left and right to switch
+  spaces. They are sent as ⌃↑, ⌃↓, ⌃→ and ⌃←, so the Mac's Mission Control shortcuts must be on (System
+  Settings › Keyboard › Keyboard Shortcuts › Mission Control; on by default).
+
+### iPhone Duo (M5)
+
+- **Folded like a laptop** (portrait, partly open): the Mac on the top half under a row of controls (Disconnect,
+  Fit, input mode, Keyboard, Shortcuts); a keyboard above a trackpad on the bottom half. The bottom trackpad is
+  always a trackpad, whatever input mode the top half is in. **Keyboard** swaps the bottom half for a full-size
+  trackpad with a row of keys.
+- **Folded like a book** (landscape, partly open): the Mac on the left, a trackpad and a row of keys on the right;
+  **Keyboard** puts the full keyboard over the trackpad.
+- **Flat, open or closed:** the M4 view, with the picture beside the toolbar instead of under it.
+- Each pose change asks the Mac for a picture of the new size once; the session stays connected across folds.
+- For working on the layout without a Mac, a Debug build launched with `-rd.demoSession YES` opens a demo
+  session with a still test picture; input is logged, not sent.
 
 Known limits: key labels are US ANSI (the Mac's active layout decides the characters typed), Caps Lock may not
 toggle the Mac's state, and the pointer stays on the streamed display.

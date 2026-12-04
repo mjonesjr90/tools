@@ -1,6 +1,6 @@
 # M5 design: iPhone Duo laptop mode
 
-Status: proposed. Scope: milestone M5 of [PLAN.md](PLAN.md) (§2.5 and the M5 row of §5). Builds on
+Status: done (2026-12-04). Scope: milestone M5 of [PLAN.md](PLAN.md) (§2.5 and the M5 row of §5). Builds on
 [M2-DESIGN.md](M2-DESIGN.md) §4.4–4.5 (keyboard, trackpad, the overlay deck) and [M4-DESIGN.md](M4-DESIGN.md) §6–7
 (the video box follows the view after 400 ms; `ViewportController`).
 
@@ -506,3 +506,6 @@ run in a simulator by the app engineer: every layout check of §4 is open.
   laptop control row with the Keyboard button swapping the deck to a full trackpad, the deck trackpad moving the
   pointer. One `video box` line per pose change, all equal to the §3.1 table. Three-finger swipes are not
   testable in the simulator (two touches at most); they wait for the device.
+
+**Step 10.** The owner tested TestFlight build 202612040248 on the iPhone Duo and reported it working. No
+`Metrics` or swipe values were changed, and R1's hysteresis rule was not needed.
